@@ -631,7 +631,7 @@ int hide_global_audit_recover(void)
 
 static NSString *maskSourceRoot(void)
 {
-	return JBROOT_PATH(@"/basebin/.hidemask");
+	return [NSString stringWithUTF8String:JBROOT_PATH("/basebin/.hidemask")];
 }
 
 // The list of currently masked paths. A bind mount does not survive a reboot,
