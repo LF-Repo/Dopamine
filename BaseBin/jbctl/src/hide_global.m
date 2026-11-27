@@ -3,6 +3,13 @@
 #import <libjailbreak/libjailbreak.h>
 #import <libjailbreak/util.h>
 #import <sys/stat.h>
+#import <sys/mount.h>
+#import <stdbool.h>
+
+// Implemented in internal.m; that file holds the unsandboxed mount helpers.
+int mount_unsandboxed(const char *type, const char *dir, int flags, void *data);
+int unmount_unsandboxed(const char *dir, int flags);
+bool fakePath_is_mounted(const char *path);
 
 // ---------------------------------------------------------------------------
 // URL scheme hiding (ported from DOEnvironmentManager.m)
@@ -508,7 +515,22 @@ static void runJailbreakLibraryAudit(void)
 			else result = @"UNMATCHED";
 
 			BOOL shouldHide = [result isEqualToString:@"BLACKLIST"] || [result isEqualToString:@"DEFAULT-BLACKLIST"];
-			if (shouldHide) hideItemAtPath([path stringByAppendingPathComponent:name]);
+			if (shouldHide) {
+				NSString *full = [path stringByAppendingPathComponent:name];
+
+				// Directories are masked rather than renamed: a renamed directory
+				// still shows up in readdir, and its "com.apple.hidden." name is
+				// itself a tell. A bindfs mask leaves the path resolvable but
+				// empty, and restoring is one unmount.
+				BOOL isDir = NO;
+				if ([fm fileExistsAtPath:full isDirectory:&isDir] && isDir) {
+					if (hide_global_block_path(full.fileSystemRepresentation) == 0) continue;
+					// Mask failed (no mount privilege for this path, EBUSY): fall
+					// through to the rename path so the item is still hidden.
+				}
+
+				hideItemAtPath(full);
+			}
 		}
 	}
 
@@ -548,6 +570,10 @@ int hide_global_audit_restore(void)
 {
 	@autoreleasepool {
 		auditLog(@"=== audit restore START ===");
+		// Masks first: a masked directory hides the renamed entries that
+		// restoreHiddenItems() needs to move back, so leaving them mounted would
+		// make the restore below silently miss everything under them.
+		hide_global_unblock_all();
 		restoreHiddenItems();
 		auditLog(@"=== audit restore END ===");
 	}
@@ -587,4 +613,176 @@ int hide_global_audit_recover(void)
 		auditLog(@"=== audit recover END ===");
 	}
 	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Bind-mount based directory masking
+// ---------------------------------------------------------------------------
+//
+// Renaming a file out of the way leaves nothing behind, but renaming a
+// *directory* leaves the quarantine directory sitting in a place a detector
+// walks, and the audit rule above has to keep skipping the "com.apple.hidden."
+// prefix on every pass. Mounting an empty directory over the target instead
+// keeps the path resolvable (stat succeeds, open of a known path still works)
+// while readdir returns nothing, and restoring is a single unmount.
+//
+// The empty source lives in the jbroot, not next to the target, so the mask
+// itself does not show up as a stray directory in /var/mobile.
+
+static NSString *maskSourceRoot(void)
+{
+	return JBROOT_PATH(@"/basebin/.hidemask");
+}
+
+// The list of currently masked paths. A bind mount does not survive a reboot,
+// so this only has to survive within one session, but it does have to survive
+// across separate jbctl invocations (hide and restore are different processes).
+static NSString *maskListPath(void)
+{
+	return [hideQuarantineRoot() stringByAppendingPathComponent:@"mask.plist"];
+}
+
+static void maskListAdd(NSString *path)
+{
+	NSMutableArray *list = [NSMutableArray arrayWithContentsOfFile:maskListPath()] ?: [NSMutableArray array];
+	if ([list containsObject:path]) return;
+	[list addObject:path];
+	[[NSFileManager defaultManager] createDirectoryAtPath:hideQuarantineRoot()
+	                          withIntermediateDirectories:YES attributes:nil error:nil];
+	[list writeToFile:maskListPath() atomically:YES];
+}
+
+static void maskListRemove(NSString *path)
+{
+	NSMutableArray *list = [NSMutableArray arrayWithContentsOfFile:maskListPath()] ?: [NSMutableArray array];
+	if (![list containsObject:path]) return;
+	[list removeObject:path];
+	[list writeToFile:maskListPath() atomically:YES];
+}
+
+static void ensureMaskSource(void)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *root = maskSourceRoot();
+	[fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];
+
+	// bindfs refuses a completely empty source in some builds, so keep one
+	// inert file in there. The name is Apple-like on purpose: if the mask is ever
+	// inspected, the single entry does not read as a jailbreak artifact.
+	NSString *keep = [root stringByAppendingPathComponent:@".com.apple.metadata"];
+	if (![fm fileExistsAtPath:keep]) {
+		[@"hidden" writeToFile:keep atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	}
+}
+
+int hide_global_block_path(const char *path)
+{
+	if (!path || path[0] != '/') return -1;
+
+	// Only mask things that are actually there; masking a missing path would
+	// create a mount point that nothing can later unmount by name.
+	struct stat st;
+	if (lstat(path, &st) != 0) return -1;
+
+	if (fakePath_is_mounted(path)) return 0; // already masked
+
+	ensureMaskSource();
+
+	// Keep the source path alive for the duration of the mount call: mount()
+	// copies the string, but fileSystemRepresentation returns a pointer that is
+	// only valid while this NSString lives.
+	NSString *src = maskSourceRoot();
+	int r = mount_unsandboxed("bindfs", path, MNT_RDONLY, (void *)src.fileSystemRepresentation);
+	if (r == 0) maskListAdd([NSString stringWithUTF8String:path]);
+	auditLog([NSString stringWithFormat:@"mask %s: %@", path, r == 0 ? @"ok" : @"FAILED"]);
+	return r;
+}
+
+int hide_global_unblock_path(const char *path)
+{
+	if (!path || path[0] != '/') return -1;
+	if (!fakePath_is_mounted(path)) {
+		maskListRemove([NSString stringWithUTF8String:path]);
+		return 0; // already gone
+	}
+	int r = unmount_unsandboxed(path, MNT_FORCE);
+	if (r == 0) maskListRemove([NSString stringWithUTF8String:path]);
+	auditLog([NSString stringWithFormat:@"unmask %s: %@", path, r == 0 ? @"ok" : @"FAILED"]);
+	return r;
+}
+
+// Unmount every directory this session masked. Called from the restore path
+// before the quarantine is drained, so a mask never outlives the hide.
+void hide_global_unblock_all(void)
+{
+	NSArray<NSString *> *list = [NSArray arrayWithContentsOfFile:maskListPath()];
+	for (NSString *path in list) {
+		hide_global_unblock_path(path.fileSystemRepresentation);
+	}
+	[[NSFileManager defaultManager] removeItemAtPath:maskListPath() error:nil];
+}
+
+// ---------------------------------------------------------------------------
+// sshd suspension
+// ---------------------------------------------------------------------------
+//
+// openssh is part of the bootstrap and not something Dopamine itself starts, so
+// it is looked up by its launchd job rather than by a hardcoded path. It is a
+// KeepAlive job: kill(2) just gets it respawned, and the listener would be back
+// before the app finished launching. bootout is the only way to actually take
+// the port down, and bootstrap brings it back.
+//
+// Detectors reach this one by connecting to 127.0.0.1:<port>, so an absent
+// listener is what makes the check pass. Stopping the daemon also removes the
+// /private/var/ssh and /etc/ssh/sshd_config angle for the duration.
+
+#define SSHD_JOB_LABEL "com.openssh.sshd"
+
+static NSString *launchctlPath(void)
+{
+	return JBROOT_PATH("/bin/launchctl");
+}
+
+int hide_global_ssh_is_running(void)
+{
+	// launchctl print exits 0 only when the job exists in the domain.
+	int r = exec_cmd(launchctlPath().fileSystemRepresentation,
+	                 "print", "system/" SSHD_JOB_LABEL, NULL);
+	return r == 0;
+}
+
+int hide_global_ssh_hide(void)
+{
+	if (!hide_global_ssh_is_running()) {
+		auditLog(@"ssh: not running, nothing to stop");
+		return 0;
+	}
+
+	int r = exec_cmd(launchctlPath().fileSystemRepresentation,
+	                 "bootout", "system/" SSHD_JOB_LABEL, NULL);
+	auditLog([NSString stringWithFormat:@"ssh: bootout returned %d", r]);
+	return r;
+}
+
+int hide_global_ssh_show(void)
+{
+	// The job plist lives in the bootstrap's LaunchDaemons directory. Its exact
+	// name has changed between openssh packaging revisions, so try the common
+	// ones instead of committing to one.
+	NSString *plistRoot = JBROOT_PATH("/Library/LaunchDaemons");
+	NSArray<NSString *> *candidates = @[@"com.openssh.sshd.plist", @"ssh.plist"];
+	NSFileManager *fm = [NSFileManager defaultManager];
+
+	for (NSString *name in candidates) {
+		NSString *plist = [plistRoot stringByAppendingPathComponent:name];
+		if (![fm fileExistsAtPath:plist]) continue;
+
+		int r = exec_cmd(launchctlPath().fileSystemRepresentation,
+		                 "bootstrap", "system", plist.fileSystemRepresentation, NULL);
+		auditLog([NSString stringWithFormat:@"ssh: bootstrap %@ returned %d", name, r]);
+		return r;
+	}
+
+	auditLog(@"ssh: no sshd plist found, leaving it stopped");
+	return -1;
 }

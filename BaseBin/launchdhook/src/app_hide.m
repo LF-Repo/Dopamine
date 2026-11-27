@@ -747,6 +747,14 @@ static bool app_hide_do_hide(void)
 		app_hide_log([NSString stringWithFormat:@"do_hide: audit hide returned %d, hide may be incomplete", auditRet]);
 	}
 
+	// Take sshd down. File hiding leaves the listener alone, and a detector that
+	// probes 127.0.0.1 for the openssh port finds it no matter what the
+	// filesystem looks like. This is undone in do_restore.
+	int sshRet = app_hide_run_jbctl("ssh", "hide");
+	if (sshRet != 0) {
+		app_hide_log([NSString stringWithFormat:@"do_hide: ssh hide returned %d", sshRet]);
+	}
+
 	// Remove the /var/jb symlink last.
 	if (unlink("/var/jb") != 0) {
 		app_hide_log([NSString stringWithFormat:@"do_hide: unlink(/var/jb) FAILED (errno %d)", errno]);
@@ -779,6 +787,13 @@ static void app_hide_do_restore(void)
 	// jbctl while /usr/lib is still the real directory, then mount fakelib last.
 	app_hide_run_jbctl("audit", "restore");
 	app_hide_run_jbctl("fakelib", "mount");
+
+	// Bring sshd back. Runs last and after the fakelib mount, so the launchctl
+	// binary it uses is the real one from the bootstrap, not the fakelib image.
+	int sshRet = app_hide_run_jbctl("ssh", "show");
+	if (sshRet != 0) {
+		app_hide_log([NSString stringWithFormat:@"do_restore: ssh show returned %d", sshRet]);
+	}
 
 	app_hide_log(@"app_hide_do_restore: full restore complete");
 }

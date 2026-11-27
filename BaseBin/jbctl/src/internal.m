@@ -264,6 +264,24 @@ int jbctl_handle_internal(const char *command, int argc, char* argv[])
 		}
 		return -1;
 	}
+	else if (!strcmp(command, "block")) {
+		// Mask a path with an empty bindfs mount so readdir() shows nothing while
+		// the path itself still resolves.
+		if (argc > 1) return hide_global_block_path(argv[1]);
+		return -1;
+	}
+	else if (!strcmp(command, "unblock")) {
+		if (argc > 1) return hide_global_unblock_path(argv[1]);
+		return -1;
+	}
+	else if (!strcmp(command, "ssh")) {
+		if (argc > 1) {
+			if (!strcmp(argv[1], "hide")) return hide_global_ssh_hide();
+			else if (!strcmp(argv[1], "show")) return hide_global_ssh_show();
+			else if (!strcmp(argv[1], "status")) return hide_global_ssh_is_running() ? 0 : 1;
+		}
+		return -1;
+	}
 	else if (!strcmp(command, "startup")) {
 		protection_set_active(true);
 		char *panicMessage = NULL;
