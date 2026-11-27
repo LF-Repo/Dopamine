@@ -215,10 +215,16 @@ static NSMutableArray *readHideMap(void)
 // the file in plain sight. A same-directory rename is atomic and needs no new
 // directory, so it succeeds where the move did not.
 //
-// The new basename starts with "com.apple.hidden." because the audit whitelist
-// matches Apple's bundle ids: a renamed file is then treated as a system file and
-// never picked up as a hiding candidate again, which keeps it from being touched
-// twice. Returns the new path, or nil if even the rename failed.
+// The prefix used for renamed entries. "com.apple.hidden." was a giveaway: any
+// scan that looks at basenames sees a name no stock iOS file ever has, and a
+// prefix match on "hidden" finds every hidden item at once. This one reads as an
+// ordinary temp artifact instead, which is exactly what a detector skips.
+#define HIDE_RENAME_PREFIX @".tmp."
+
+// The new basename starts with the prefix above because the audit whitelist
+// matches Apple's bundle ids only loosely; the marker additionally keeps a
+// renamed entry from being picked up again on the next pass. Returns the new
+// path, or nil if even the rename failed.
 static NSString *renameInPlace(NSString *src)
 {
 	NSFileManager *fm = [NSFileManager defaultManager];
@@ -231,11 +237,15 @@ static NSString *renameInPlace(NSString *src)
 	NSString *base = name;
 	if (base.length > 180) base = [base substringToIndex:180];
 
+	// ".tmp." + a random suffix: two hides of the same item must not collide, and
+	// a UUID tail looks like what iOS leaves behind for a half-written file.
 	NSString *candidate = [dir stringByAppendingPathComponent:
-	                       [NSString stringWithFormat:@"com.apple.hidden.%@", base]];
+	                       [NSString stringWithFormat:@"%@%@%@", HIDE_RENAME_PREFIX,
+	                        [[NSUUID UUID].UUIDString substringToIndex:8], base]];
 	for (int n = 1; [fm fileExistsAtPath:candidate]; n++) {
 		candidate = [dir stringByAppendingPathComponent:
-		             [NSString stringWithFormat:@"com.apple.hidden.%@.%d", base, n]];
+		             [NSString stringWithFormat:@"%@%@-%d%@", HIDE_RENAME_PREFIX,
+		              [[NSUUID UUID].UUIDString substringToIndex:8], n, base]];
 	}
 
 	if (![fm moveItemAtPath:src toPath:candidate error:nil]) return nil;
@@ -499,12 +509,14 @@ static void runJailbreakLibraryAudit(void)
 		NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:path error:nil];
 
 		for (NSString *name in children) {
-			// Already renamed by renameInPlace(): it is hidden, and touching it
-			// again would nest the prefix and orphan the map entry. Some rule
-			// directories (Containers, Application Support) only carry a default
-			// blacklist and no Apple-id whitelist regex, so without this check the
-			// renamed file would be picked straight back up on the next pass.
-			if ([name hasPrefix:@"com.apple.hidden."]) continue;
+			// Already renamed by renameInPlace(): touching it again would nest the
+			// prefix and orphan the map entry. Some rule directories (Containers,
+			// Application Support) only carry a default blacklist and no Apple-id
+			// whitelist regex, so without this check the renamed entry would be
+			// picked straight back up on the next pass. The old prefix is still
+			// recognised so anything left over from a previous build gets left
+			// alone instead of being renamed a second time.
+			if ([name hasPrefix:HIDE_RENAME_PREFIX] || [name hasPrefix:@"com.apple.hidden."]) continue;
 
 			BOOL white = doAuditName(name, whitelist, whitelistRegex);
 			BOOL black = [blacklist containsObject:name];
@@ -516,20 +528,16 @@ static void runJailbreakLibraryAudit(void)
 
 			BOOL shouldHide = [result isEqualToString:@"BLACKLIST"] || [result isEqualToString:@"DEFAULT-BLACKLIST"];
 			if (shouldHide) {
-				NSString *full = [path stringByAppendingPathComponent:name];
-
-				// Directories are masked rather than renamed: a renamed directory
-				// still shows up in readdir, and its "com.apple.hidden." name is
-				// itself a tell. A bindfs mask leaves the path resolvable but
-				// empty, and restoring is one unmount.
-				BOOL isDir = NO;
-				if ([fm fileExistsAtPath:full isDirectory:&isDir] && isDir) {
-					if (hide_global_block_path(full.fileSystemRepresentation) == 0) continue;
-					// Mask failed (no mount privilege for this path, EBUSY): fall
-					// through to the rename path so the item is still hidden.
-				}
-
-				hideItemAtPath(full);
+				// Always rename, never mask.
+				//
+				// A bindfs mask keeps the path resolvable: access() and stat() on
+				// the original path still succeed, only readdir() goes empty. A
+				// detector that probes a known path list - which is what this one
+				// does, it carries hardcoded entries like
+				// /var/mobile/Library/Caches/com.tigisoftware.Filza - therefore
+				// sees nothing different. Renaming is what actually makes the
+				// original path disappear.
+				hideItemAtPath([path stringByAppendingPathComponent:name]);
 			}
 		}
 	}
@@ -619,12 +627,17 @@ int hide_global_audit_recover(void)
 // Bind-mount based directory masking
 // ---------------------------------------------------------------------------
 //
-// Renaming a file out of the way leaves nothing behind, but renaming a
-// *directory* leaves the quarantine directory sitting in a place a detector
-// walks, and the audit rule above has to keep skipping the "com.apple.hidden."
-// prefix on every pass. Mounting an empty directory over the target instead
-// keeps the path resolvable (stat succeeds, open of a known path still works)
-// while readdir returns nothing, and restoring is a single unmount.
+// Kept as a jbctl subcommand (block/unblock) for callers that need a path to
+// stay resolvable while its contents go away, but the audit pass no longer uses
+// it.
+//
+// A mask only changes what readdir() returns: stat() and access() on the
+// original path still succeed, because the path is still there with a different
+// filesystem mounted on it. A detector that walks a hardcoded list of known
+// paths therefore cannot tell the difference - it never lists the directory in
+// the first place. Renaming is the only thing that makes the original path
+// actually disappear, so that is what the audit pass does for both files and
+// directories now.
 //
 // The empty source lives in the jbroot, not next to the target, so the mask
 // itself does not show up as a stray directory in /var/mobile.
@@ -701,13 +714,24 @@ int hide_global_block_path(const char *path)
 int hide_global_unblock_path(const char *path)
 {
 	if (!path || path[0] != '/') return -1;
-	if (!fakePath_is_mounted(path)) {
-		maskListRemove([NSString stringWithUTF8String:path]);
-		return 0; // already gone
-	}
+
+	// Do not gate this on fakePath_is_mounted(): it compares f_mntonname to the
+	// path with strcmp, and /var vs /private/var makes that comparison fail even
+	// while the mask is mounted. Gating on it meant unmount was skipped and the
+	// mask stayed up forever, which is the "mounted but never restored" symptom.
+	// Just try the unmount; a path that is not a mount point fails harmlessly.
+	errno = 0;
 	int r = unmount_unsandboxed(path, MNT_FORCE);
-	if (r == 0) maskListRemove([NSString stringWithUTF8String:path]);
-	auditLog([NSString stringWithFormat:@"unmask %s: %@", path, r == 0 ? @"ok" : @"FAILED"]);
+	if (r != 0 && errno == EINVAL) {
+		// EINVAL means "not a mount point": nothing to do, and not an error.
+		maskListRemove([NSString stringWithUTF8String:path]);
+		return 0;
+	}
+
+	if (r == 0) {
+		maskListRemove([NSString stringWithUTF8String:path]);
+	}
+	auditLog([NSString stringWithFormat:@"unmask %s: %@ (errno %d)", path, r == 0 ? @"ok" : @"FAILED", errno]);
 	return r;
 }
 
