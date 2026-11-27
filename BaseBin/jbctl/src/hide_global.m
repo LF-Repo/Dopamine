@@ -740,28 +740,33 @@ void hide_global_unblock_all(void)
 
 static NSString *launchctlPath(void)
 {
-	return JBROOT_PATH("/bin/launchctl");
+	// JBROOT_PATH on a char* literal yields a char*, so convert explicitly.
+	// Passing an NSString literal instead would take the ObjC overload, but a
+	// plain string keeps this consistent with how the rest of the file calls it.
+	return [NSString stringWithUTF8String:JBROOT_PATH("/bin/launchctl")];
 }
 
 int hide_global_ssh_is_running(void)
 {
-	// launchctl print exits 0 only when the job exists in the domain.
-	int r = exec_cmd(launchctlPath().fileSystemRepresentation,
-	                 "print", "system/" SSHD_JOB_LABEL, NULL);
+	// Hold the NSString for the whole call: its fileSystemRepresentation pointer
+	// is only valid while the object is alive, and exec_cmd does not copy it
+	// before spawning.
+	NSString *lc = launchctlPath();
+	int r = exec_cmd(lc.fileSystemRepresentation, "print", "system/" SSHD_JOB_LABEL, NULL);
 	return r == 0;
 }
 
 int hide_global_ssh_hide(void)
 {
-	if (!hide_global_ssh_is_running()) {
-		auditLog(@"ssh: not running, nothing to stop");
-		return 0;
+	if (hide_global_ssh_is_running()) {
+		NSString *lc = launchctlPath();
+		int r = exec_cmd(lc.fileSystemRepresentation, "bootout", "system/" SSHD_JOB_LABEL, NULL);
+		auditLog([NSString stringWithFormat:@"ssh: bootout returned %d", r]);
+		return r;
 	}
 
-	int r = exec_cmd(launchctlPath().fileSystemRepresentation,
-	                 "bootout", "system/" SSHD_JOB_LABEL, NULL);
-	auditLog([NSString stringWithFormat:@"ssh: bootout returned %d", r]);
-	return r;
+	auditLog(@"ssh: not running, nothing to stop");
+	return 0;
 }
 
 int hide_global_ssh_show(void)
@@ -769,7 +774,7 @@ int hide_global_ssh_show(void)
 	// The job plist lives in the bootstrap's LaunchDaemons directory. Its exact
 	// name has changed between openssh packaging revisions, so try the common
 	// ones instead of committing to one.
-	NSString *plistRoot = JBROOT_PATH("/Library/LaunchDaemons");
+	NSString *plistRoot = [NSString stringWithUTF8String:JBROOT_PATH("/Library/LaunchDaemons")];
 	NSArray<NSString *> *candidates = @[@"com.openssh.sshd.plist", @"ssh.plist"];
 	NSFileManager *fm = [NSFileManager defaultManager];
 
@@ -777,7 +782,8 @@ int hide_global_ssh_show(void)
 		NSString *plist = [plistRoot stringByAppendingPathComponent:name];
 		if (![fm fileExistsAtPath:plist]) continue;
 
-		int r = exec_cmd(launchctlPath().fileSystemRepresentation,
+		NSString *lc = launchctlPath();
+		int r = exec_cmd(lc.fileSystemRepresentation,
 		                 "bootstrap", "system", plist.fileSystemRepresentation, NULL);
 		auditLog([NSString stringWithFormat:@"ssh: bootstrap %@ returned %d", name, r]);
 		return r;
