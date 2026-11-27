@@ -751,9 +751,59 @@ static NSString *launchDaemonsRoot(void)
 	return [[NSFileManager defaultManager] fileExistsAtPath:root] ? root : nil;
 }
 
-// Find the sshd job plist and return its Label. Matching is on the executable
-// the plist runs rather than on the file name, so a renamed packaging revision
-// still resolves.
+// Find the sshd job plist and return its Label.
+//
+// The Procursus job is an inetd-style one: Program is /var/jb/bin/sh and the
+// actual server only appears as the second ProgramArguments entry
+// (sshd-keygen-wrapper). Matching on Program alone therefore never found it,
+// which is exactly why the earlier attempts reported "nothing to stop" and left
+// the listener up. So every string the plist carries is inspected, and the
+// Sockets block is checked as a fallback.
+static NSString *sshdJobLabelMatching(NSDictionary *plist)
+{
+	if (![plist isKindOfClass:[NSDictionary class]]) return nil;
+
+	BOOL matches = NO;
+
+	NSString *program = plist[@"Program"];
+	if ([program isKindOfClass:[NSString class]] && [program containsString:@"sshd"]) {
+		matches = YES;
+	}
+
+	NSArray *args = plist[@"ProgramArguments"];
+	if (!matches && [args isKindOfClass:[NSArray class]]) {
+		for (id arg in args) {
+			if ([arg isKindOfClass:[NSString class]] && [arg containsString:@"sshd"]) {
+				matches = YES;
+				break;
+			}
+		}
+	}
+
+	if (!matches) {
+		// inetd-style jobs may name nothing but the listener. The port number is
+		// the giveaway: this bootstrap's sshd listens on 2222 alongside ssh.
+		NSDictionary *sockets = plist[@"Sockets"];
+		if ([sockets isKindOfClass:[NSDictionary class]]) {
+			for (NSString *key in sockets) {
+				id spec = sockets[key];
+				if (![spec isKindOfClass:[NSDictionary class]]) continue;
+				id service = spec[@"SockServiceName"];
+				if (![service isKindOfClass:[NSString class]]) continue;
+				if ([service isEqualToString:@"2222"] || [service containsString:@"ssh"]) {
+					matches = YES;
+					break;
+				}
+			}
+		}
+	}
+
+	if (!matches) return nil;
+
+	NSString *label = plist[@"Label"];
+	return ([label isKindOfClass:[NSString class]] && label.length > 0) ? label : nil;
+}
+
 static NSString *sshdJobLabel(void)
 {
 	NSString *root = launchDaemonsRoot();
@@ -766,22 +816,8 @@ static NSString *sshdJobLabel(void)
 
 		NSString *plistPath = [root stringByAppendingPathComponent:name];
 		NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-		if (![plist isKindOfClass:[NSDictionary class]]) continue;
-
-		// Identify by the program it launches. Reasonable spellings across
-		// openssh packaging revisions, all of which mean "this is sshd".
-		NSString *program = plist[@"Program"];
-		if (![program isKindOfClass:[NSString class]]) {
-			NSArray *args = plist[@"ProgramArguments"];
-			if ([args isKindOfClass:[NSArray class]] && args.count > 0) {
-				program = [args.firstObject isKindOfClass:[NSString class]] ? args.firstObject : nil;
-			}
-		}
-		if (![program isKindOfClass:[NSString class]]) continue;
-		if (![program containsString:@"sshd"]) continue;
-
-		NSString *label = plist[@"Label"];
-		if ([label isKindOfClass:[NSString class]] && label.length > 0) return label;
+		NSString *label = sshdJobLabelMatching(plist);
+		if (label) return label;
 	}
 
 	return nil;
@@ -820,16 +856,24 @@ int hide_global_ssh_hide(void)
 		NSString *domain = [@"system/" stringByAppendingString:label];
 		int r = exec_cmd(lc.fileSystemRepresentation, "bootout", domain.fileSystemRepresentation, NULL);
 		auditLog([NSString stringWithFormat:@"ssh: bootout %@ returned %d", label, r]);
-		if (r == 0) return 0;
+
+		// bootout returns 0 for "the job was submitted for removal", which is not
+		// the same as the socket being gone. Ask launchctl again: only a job that
+		// is no longer loaded has had its listener closed.
+		if (!hide_global_ssh_is_running()) {
+			auditLog(@"ssh: listener closed");
+			return 0;
+		}
+		auditLog(@"ssh: job still loaded after bootout");
+		return -1;
 	}
 
-	// Fall through: the job was not loaded under the label we found, or bootout
-	// failed. killall -9 on sshd is enough here because the point is to close
-	// the socket for the duration of the hide, and a KeepAlive respawn only
-	// happens if launchd still owns the job - which it does not in this branch.
-	int kr = exec_cmd("/usr/bin/killall", "-9", "sshd", NULL);
-	auditLog([NSString stringWithFormat:@"ssh: killall sshd returned %d", kr]);
-	return kr == 0 ? 0 : -1;
+	// No killall fallback here: this job is inetd-style, meaning launchd owns the
+	// listening socket and hands it to a fresh child per connection. Killing the
+	// child closes nothing, and would also look like success while the port stays
+	// up. If bootout did not run or did not work, report the failure instead.
+	auditLog(@"ssh: bootout failed, listener may still be up");
+	return -1;
 }
 
 int hide_global_ssh_show(void)
