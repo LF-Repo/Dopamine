@@ -727,16 +727,14 @@ void hide_global_unblock_all(void)
 // ---------------------------------------------------------------------------
 //
 // openssh is part of the bootstrap and not something Dopamine itself starts, so
-// it is looked up by its launchd job rather than by a hardcoded path. It is a
-// KeepAlive job: kill(2) just gets it respawned, and the listener would be back
-// before the app finished launching. bootout is the only way to actually take
-// the port down, and bootstrap brings it back.
+// nothing here may assume a job label: the label is whatever the installed
+// plist says, and guessing it is why an earlier attempt left the listener up.
+// The plist is located first, its Label is read out of it, and only then is
+// launchctl asked about that label.
 //
-// Detectors reach this one by connecting to 127.0.0.1:<port>, so an absent
-// listener is what makes the check pass. Stopping the daemon also removes the
-// /private/var/ssh and /etc/ssh/sshd_config angle for the duration.
-
-#define SSHD_JOB_LABEL "com.openssh.sshd"
+// sshd is a KeepAlive job, so kill(2) just gets it respawned and the port would
+// be back before the app finished launching. bootout is what actually takes the
+// listener down, and bootstrap brings it back.
 
 static NSString *launchctlPath(void)
 {
@@ -746,49 +744,119 @@ static NSString *launchctlPath(void)
 	return [NSString stringWithUTF8String:JBROOT_PATH("/bin/launchctl")];
 }
 
+// The LaunchDaemons directory of the bootstrap, or nil if it cannot be read.
+static NSString *launchDaemonsRoot(void)
+{
+	NSString *root = [NSString stringWithUTF8String:JBROOT_PATH("/Library/LaunchDaemons")];
+	return [[NSFileManager defaultManager] fileExistsAtPath:root] ? root : nil;
+}
+
+// Find the sshd job plist and return its Label. Matching is on the executable
+// the plist runs rather than on the file name, so a renamed packaging revision
+// still resolves.
+static NSString *sshdJobLabel(void)
+{
+	NSString *root = launchDaemonsRoot();
+	if (!root) return nil;
+
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:root error:nil];
+	for (NSString *name in names) {
+		if (![name.pathExtension isEqualToString:@"plist"]) continue;
+
+		NSString *plistPath = [root stringByAppendingPathComponent:name];
+		NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+		if (![plist isKindOfClass:[NSDictionary class]]) continue;
+
+		// Identify by the program it launches. Reasonable spellings across
+		// openssh packaging revisions, all of which mean "this is sshd".
+		NSString *program = plist[@"Program"];
+		if (![program isKindOfClass:[NSString class]]) {
+			NSArray *args = plist[@"ProgramArguments"];
+			if ([args isKindOfClass:[NSArray class]] && args.count > 0) {
+				program = [args.firstObject isKindOfClass:[NSString class]] ? args.firstObject : nil;
+			}
+		}
+		if (![program isKindOfClass:[NSString class]]) continue;
+		if (![program containsString:@"sshd"]) continue;
+
+		NSString *label = plist[@"Label"];
+		if ([label isKindOfClass:[NSString class]] && label.length > 0) return label;
+	}
+
+	return nil;
+}
+
 int hide_global_ssh_is_running(void)
 {
 	// Hold the NSString for the whole call: its fileSystemRepresentation pointer
 	// is only valid while the object is alive, and exec_cmd does not copy it
 	// before spawning.
+	NSString *label = sshdJobLabel();
+	if (!label) return 0;
+
 	NSString *lc = launchctlPath();
-	int r = exec_cmd(lc.fileSystemRepresentation, "print", "system/" SSHD_JOB_LABEL, NULL);
+	NSString *domain = [@"system/" stringByAppendingString:label];
+	int r = exec_cmd(lc.fileSystemRepresentation, "print", domain.fileSystemRepresentation, NULL);
 	return r == 0;
 }
 
 int hide_global_ssh_hide(void)
 {
-	if (hide_global_ssh_is_running()) {
-		NSString *lc = launchctlPath();
-		int r = exec_cmd(lc.fileSystemRepresentation, "bootout", "system/" SSHD_JOB_LABEL, NULL);
-		auditLog([NSString stringWithFormat:@"ssh: bootout returned %d", r]);
-		return r;
+	NSString *label = sshdJobLabel();
+	if (!label) {
+		auditLog(@"ssh: no sshd plist found, nothing to stop");
+		return 0;
 	}
 
-	auditLog(@"ssh: not running, nothing to stop");
-	return 0;
+	// Only boot out a job launchd actually knows about; bootout on a label that
+	// is not loaded fails and would otherwise be reported as the reason the
+	// listener stayed up.
+	if (hide_global_ssh_is_running()) {
+		NSString *lc = launchctlPath();
+		NSString *domain = [@"system/" stringByAppendingString:label];
+		int r = exec_cmd(lc.fileSystemRepresentation, "bootout", domain.fileSystemRepresentation, NULL);
+		auditLog([NSString stringWithFormat:@"ssh: bootout %@ returned %d", label, r]);
+		if (r == 0) return 0;
+	}
+
+	// Fall through: the job was not loaded under the label we found, or bootout
+	// failed. killall -9 on sshd is enough here because the point is to close
+	// the socket for the duration of the hide, and a KeepAlive respawn only
+	// happens if launchd still owns the job - which it does not in this branch.
+	int kr = exec_cmd("/usr/bin/killall", "-9", "sshd", NULL);
+	auditLog([NSString stringWithFormat:@"ssh: killall sshd returned %d", kr]);
+	return kr == 0 ? 0 : -1;
 }
 
 int hide_global_ssh_show(void)
 {
-	// The job plist lives in the bootstrap's LaunchDaemons directory. Its exact
-	// name has changed between openssh packaging revisions, so try the common
-	// ones instead of committing to one.
-	NSString *plistRoot = [NSString stringWithUTF8String:JBROOT_PATH("/Library/LaunchDaemons")];
-	NSArray<NSString *> *candidates = @[@"com.openssh.sshd.plist", @"ssh.plist"];
-	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *label = sshdJobLabel();
+	NSString *root = launchDaemonsRoot();
+	if (!label || !root) {
+		auditLog(@"ssh: no sshd plist found, leaving it stopped");
+		return -1;
+	}
 
-	for (NSString *name in candidates) {
-		NSString *plist = [plistRoot stringByAppendingPathComponent:name];
-		if (![fm fileExistsAtPath:plist]) continue;
+	// Reload by path: bootstrap takes the plist, so the label inside it does not
+	// have to match the file name.
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:root error:nil];
+	for (NSString *name in names) {
+		if (![name.pathExtension isEqualToString:@"plist"]) continue;
+
+		NSString *plistPath = [root stringByAppendingPathComponent:name];
+		NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+		if (![plist isKindOfClass:[NSDictionary class]]) continue;
+		if (![plist[@"Label"] isEqualToString:label]) continue;
 
 		NSString *lc = launchctlPath();
 		int r = exec_cmd(lc.fileSystemRepresentation,
-		                 "bootstrap", "system", plist.fileSystemRepresentation, NULL);
+		                 "bootstrap", "system", plistPath.fileSystemRepresentation, NULL);
 		auditLog([NSString stringWithFormat:@"ssh: bootstrap %@ returned %d", name, r]);
 		return r;
 	}
 
-	auditLog(@"ssh: no sshd plist found, leaving it stopped");
+	auditLog(@"ssh: plist vanished before it could be reloaded");
 	return -1;
 }

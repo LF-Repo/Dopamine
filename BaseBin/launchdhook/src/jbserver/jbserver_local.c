@@ -49,7 +49,13 @@ void jbserver_local_stop(void)
 	void *r;
 	pthread_join(gLocalJBServerThread, &r);
 
-	mach_port_deallocate(mach_task_self(), gLocalJBServerPort);
+	// mach_port_deallocate only drops the send right taken by
+	// mach_port_insert_right; the receive right created by mach_port_allocate
+	// survived every start/stop cycle. That leaked a port name (and the task
+	// port reference behind it) on each jbctl spawn, which is what showed up as
+	// "the process task port has extra references" until a reboot. destroy takes
+	// both rights off, which is what actually frees the name.
+	mach_port_destroy(mach_task_self(), gLocalJBServerPort);
 	gLocalJBServerPort = MACH_PORT_NULL;
 	gLocalJBServerThread = NULL;
 }
