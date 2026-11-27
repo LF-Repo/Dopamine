@@ -738,10 +738,10 @@ void hide_global_unblock_all(void)
 
 static NSString *launchctlPath(void)
 {
-	// JBROOT_PATH on a char* literal yields a char*, so convert explicitly.
-	// Passing an NSString literal instead would take the ObjC overload, but a
-	// plain string keeps this consistent with how the rest of the file calls it.
-	return [NSString stringWithUTF8String:JBROOT_PATH("/bin/launchctl")];
+	// launchctl lives in /usr/bin inside the bootstrap, not /bin. Getting this
+	// wrong made every ssh call fail with ENOENT while still reporting success
+	// from the hide path, which is why the listener was never taken down.
+	return [NSString stringWithUTF8String:JBROOT_PATH("/usr/bin/launchctl")];
 }
 
 // The LaunchDaemons directory of the bootstrap, or nil if it cannot be read.
@@ -805,8 +805,11 @@ int hide_global_ssh_hide(void)
 {
 	NSString *label = sshdJobLabel();
 	if (!label) {
-		auditLog(@"ssh: no sshd plist found, nothing to stop");
-		return 0;
+		// Do not report success here. Returning 0 when nothing was stopped is
+		// what made an earlier attempt look like it worked while the listener
+		// stayed up, and it hid the real failure for a whole test cycle.
+		auditLog(@"ssh: no sshd plist found under LaunchDaemons");
+		return -1;
 	}
 
 	// Only boot out a job launchd actually knows about; bootout on a label that
