@@ -882,12 +882,21 @@ int hide_global_ssh_hide(void)
 {
 	NSString *label = sshdJobLabel();
 	NSString *root = launchDaemonsRoot();
+	NSString *plistPath = sshdPlistPath();
+	NSString *lc = launchctlPath();
+
+	// Log the whole picture up front. exec_cmd discards the child's stderr, so
+	// launchctl's actual complaint is never visible; recording what we resolved
+	// is the only way to tell a missing path from a rejected command.
+	auditLog([NSString stringWithFormat:@"ssh: label=%@ root=%@ plist=%@ launchctl=%@ exists=%d",
+	          label ?: @"(nil)", root ?: @"(nil)", plistPath ?: @"(nil)", lc,
+	          [[NSFileManager defaultManager] fileExistsAtPath:lc] ? 1 : 0]);
+
 	if (!label || !root) {
 		auditLog(@"ssh: no sshd plist found under LaunchDaemons");
 		return -1;
 	}
 
-	NSString *lc = launchctlPath();
 	NSString *domain = [@"system/" stringByAppendingString:label];
 
 	// bootout first; it is the modern form and works on newer launchctl. The
@@ -898,7 +907,6 @@ int hide_global_ssh_hide(void)
 		// Fall back to the older pair, which is what the rest of this codebase
 		// uses and therefore definitely works here. unload takes the plist path,
 		// not the label.
-		NSString *plistPath = sshdPlistPath();
 		if (plistPath) {
 			r = exec_cmd(lc.fileSystemRepresentation, "unload", plistPath.fileSystemRepresentation, NULL);
 			auditLog([NSString stringWithFormat:@"ssh: unload returned %d", r]);
