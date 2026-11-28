@@ -760,18 +760,46 @@ void hide_global_unblock_all(void)
 // be back before the app finished launching. bootout is what actually takes the
 // listener down, and bootstrap brings it back.
 
+// Resolve a path inside the bootstrap, preferring /var/jb.
+//
+// JBROOT_PATH goes through jbclient_get_jbroot(), which caches its result in a
+// dispatch_once block: if the XPC round trip fails the first time it is called,
+// the cached path stays empty forever and every later JBROOT_PATH resolves to
+// NULL. That is what made the ssh helpers fail while the audit pass worked - the
+// audit rules are absolute (/var/mobile/...) and never touch the jbroot, so they
+// were unaffected.
+//
+// /var/jb is a symlink to the same place and is present during a hide (it is
+// unlinked after the ssh step runs), so prefer it and fall back to JBROOT_PATH.
+static NSString *bootstrapPath(NSString *relative)
+{
+	NSString *viaVarJb = [@"/var/jb" stringByAppendingString:relative];
+	if ([[NSFileManager defaultManager] fileExistsAtPath:viaVarJb]) return viaVarJb;
+
+	const char *root = JBROOT_PATH("");
+	if (root && root[0]) {
+		NSString *viaRoot = [NSString stringWithUTF8String:root];
+		return [viaRoot stringByAppendingString:relative];
+	}
+	return nil;
+}
+
 static NSString *launchctlPath(void)
 {
 	// launchctl lives in /usr/bin inside the bootstrap, not /bin. Getting this
 	// wrong made every ssh call fail with ENOENT while still reporting success
 	// from the hide path, which is why the listener was never taken down.
-	return [NSString stringWithUTF8String:JBROOT_PATH("/usr/bin/launchctl")];
+	//
+	// bootstrapPath rather than JBROOT_PATH directly: see the note above about
+	// the dispatch_once cache going empty.
+	return bootstrapPath(@"/usr/bin/launchctl");
 }
 
 // The LaunchDaemons directory of the bootstrap, or nil if it cannot be read.
 static NSString *launchDaemonsRoot(void)
 {
-	NSString *root = [NSString stringWithUTF8String:JBROOT_PATH("/Library/LaunchDaemons")];
+	NSString *root = bootstrapPath(@"/Library/LaunchDaemons");
+	if (!root) return nil;
 	return [[NSFileManager defaultManager] fileExistsAtPath:root] ? root : nil;
 }
 
@@ -888,12 +916,12 @@ int hide_global_ssh_hide(void)
 	// Log the whole picture up front. exec_cmd discards the child's stderr, so
 	// launchctl's actual complaint is never visible; recording what we resolved
 	// is the only way to tell a missing path from a rejected command.
+	BOOL lcExists = lc ? [[NSFileManager defaultManager] fileExistsAtPath:lc] : NO;
 	auditLog([NSString stringWithFormat:@"ssh: label=%@ root=%@ plist=%@ launchctl=%@ exists=%d",
-	          label ?: @"(nil)", root ?: @"(nil)", plistPath ?: @"(nil)", lc,
-	          [[NSFileManager defaultManager] fileExistsAtPath:lc] ? 1 : 0]);
+	          label ?: @"(nil)", root ?: @"(nil)", plistPath ?: @"(nil)", lc ?: @"(nil)", lcExists ? 1 : 0]);
 
-	if (!label || !root) {
-		auditLog(@"ssh: no sshd plist found under LaunchDaemons");
+	if (!label || !root || !lc || !lcExists) {
+		auditLog(@"ssh: cannot resolve the bootstrap paths, sshd left alone");
 		return -1;
 	}
 
@@ -929,10 +957,19 @@ int hide_global_ssh_show(void)
 	}
 
 	NSString *lc = launchctlPath();
+	NSString *root = launchDaemonsRoot();
+	NSString *plistPath = sshdPlistPath();
+
+	auditLog([NSString stringWithFormat:@"ssh show: label=%@ root=%@ plist=%@ launchctl=%@",
+	          label, root ?: @"(nil)", plistPath ?: @"(nil)", lc ?: @"(nil)"]);
+
+	if (!lc) {
+		auditLog(@"ssh: cannot resolve launchctl, not reloading");
+		return -1;
+	}
 
 	// bootstrap wants the *directory* holding the plists, not a single plist.
 	// Passing the file made it exit 8192 (EX_USAGE) and reload nothing.
-	NSString *root = launchDaemonsRoot();
 	if (root) {
 		int r = exec_cmd(lc.fileSystemRepresentation,
 		                 "bootstrap", "system", root.fileSystemRepresentation, NULL);
@@ -941,7 +978,6 @@ int hide_global_ssh_show(void)
 	}
 
 	// Older form, same as the rest of the codebase uses. Takes the plist path.
-	NSString *plistPath = sshdPlistPath();
 	if (plistPath) {
 		int r = exec_cmd(lc.fileSystemRepresentation, "load", plistPath.fileSystemRepresentation, NULL);
 		auditLog([NSString stringWithFormat:@"ssh: load returned %d", r]);
