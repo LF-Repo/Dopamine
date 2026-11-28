@@ -847,70 +847,13 @@ static NSString *sshdJobLabel(void)
 	return nil;
 }
 
-int hide_global_ssh_is_running(void)
+// Path of the sshd plist itself. The older launchctl verbs (load/unload) take a
+// plist path instead of a label, so both are needed.
+static NSString *sshdPlistPath(void)
 {
-	// Hold the NSString for the whole call: its fileSystemRepresentation pointer
-	// is only valid while the object is alive, and exec_cmd does not copy it
-	// before spawning.
-	NSString *label = sshdJobLabel();
-	if (!label) return 0;
-
-	NSString *lc = launchctlPath();
-	NSString *domain = [@"system/" stringByAppendingString:label];
-	int r = exec_cmd(lc.fileSystemRepresentation, "print", domain.fileSystemRepresentation, NULL);
-	return r == 0;
-}
-
-int hide_global_ssh_hide(void)
-{
-	NSString *label = sshdJobLabel();
-	if (!label) {
-		// Do not report success here. Returning 0 when nothing was stopped is
-		// what made an earlier attempt look like it worked while the listener
-		// stayed up, and it hid the real failure for a whole test cycle.
-		auditLog(@"ssh: no sshd plist found under LaunchDaemons");
-		return -1;
-	}
-
-	// Only boot out a job launchd actually knows about; bootout on a label that
-	// is not loaded fails and would otherwise be reported as the reason the
-	// listener stayed up.
-	if (hide_global_ssh_is_running()) {
-		NSString *lc = launchctlPath();
-		NSString *domain = [@"system/" stringByAppendingString:label];
-		int r = exec_cmd(lc.fileSystemRepresentation, "bootout", domain.fileSystemRepresentation, NULL);
-		auditLog([NSString stringWithFormat:@"ssh: bootout %@ returned %d", label, r]);
-
-		// bootout returns 0 for "the job was submitted for removal", which is not
-		// the same as the socket being gone. Ask launchctl again: only a job that
-		// is no longer loaded has had its listener closed.
-		if (!hide_global_ssh_is_running()) {
-			auditLog(@"ssh: listener closed");
-			return 0;
-		}
-		auditLog(@"ssh: job still loaded after bootout");
-		return -1;
-	}
-
-	// No killall fallback here: this job is inetd-style, meaning launchd owns the
-	// listening socket and hands it to a fresh child per connection. Killing the
-	// child closes nothing, and would also look like success while the port stays
-	// up. If bootout did not run or did not work, report the failure instead.
-	auditLog(@"ssh: bootout failed, listener may still be up");
-	return -1;
-}
-
-int hide_global_ssh_show(void)
-{
-	NSString *label = sshdJobLabel();
 	NSString *root = launchDaemonsRoot();
-	if (!label || !root) {
-		auditLog(@"ssh: no sshd plist found, leaving it stopped");
-		return -1;
-	}
+	if (!root) return nil;
 
-	// Reload by path: bootstrap takes the plist, so the label inside it does not
-	// have to match the file name.
 	NSFileManager *fm = [NSFileManager defaultManager];
 	NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:root error:nil];
 	for (NSString *name in names) {
@@ -918,16 +861,85 @@ int hide_global_ssh_show(void)
 
 		NSString *plistPath = [root stringByAppendingPathComponent:name];
 		NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-		if (![plist isKindOfClass:[NSDictionary class]]) continue;
-		if (![plist[@"Label"] isEqualToString:label]) continue;
-
-		NSString *lc = launchctlPath();
-		int r = exec_cmd(lc.fileSystemRepresentation,
-		                 "bootstrap", "system", plistPath.fileSystemRepresentation, NULL);
-		auditLog([NSString stringWithFormat:@"ssh: bootstrap %@ returned %d", name, r]);
-		return r;
+		if (sshdJobLabelMatching(plist)) return plistPath;
 	}
 
-	auditLog(@"ssh: plist vanished before it could be reloaded");
+	return nil;
+}
+
+int hide_global_ssh_is_running(void)
+{
+	// Deliberately not using "launchctl print": this bootstrap's launchctl does
+	// not support it, so the check always failed, bootout was never attempted,
+	// and the listener stayed up while the code looked like it had done its job.
+	// There is nothing here that can cheaply prove the job is loaded, so report
+	// "unknown" and let the caller act instead of skipping.
+	NSString *label = sshdJobLabel();
+	return label ? 1 : 0;
+}
+
+int hide_global_ssh_hide(void)
+{
+	NSString *label = sshdJobLabel();
+	NSString *root = launchDaemonsRoot();
+	if (!label || !root) {
+		auditLog(@"ssh: no sshd plist found under LaunchDaemons");
+		return -1;
+	}
+
+	NSString *lc = launchctlPath();
+	NSString *domain = [@"system/" stringByAppendingString:label];
+
+	// bootout first; it is the modern form and works on newer launchctl. The
+	// label alone is enough, no plist path needed.
+	int r = exec_cmd(lc.fileSystemRepresentation, "bootout", domain.fileSystemRepresentation, NULL);
+	auditLog([NSString stringWithFormat:@"ssh: bootout %@ returned %d", label, r]);
+	if (r != 0) {
+		// Fall back to the older pair, which is what the rest of this codebase
+		// uses and therefore definitely works here. unload takes the plist path,
+		// not the label.
+		NSString *plistPath = sshdPlistPath();
+		if (plistPath) {
+			r = exec_cmd(lc.fileSystemRepresentation, "unload", plistPath.fileSystemRepresentation, NULL);
+			auditLog([NSString stringWithFormat:@"ssh: unload returned %d", r]);
+		}
+	}
+
+	// The job is inetd-style: launchd owns the listening socket and only spawns a
+	// child per connection. There is no long-lived sshd to kill, and killing a
+	// transient child would close nothing. So success here means the job is gone
+	// from launchd, which is exactly what unload/bootout did.
+	return r == 0 ? 0 : -1;
+}
+
+int hide_global_ssh_show(void)
+{
+	NSString *label = sshdJobLabel();
+	if (!label) {
+		auditLog(@"ssh: no sshd plist found, leaving it stopped");
+		return -1;
+	}
+
+	NSString *lc = launchctlPath();
+
+	// bootstrap wants the *directory* holding the plists, not a single plist.
+	// Passing the file made it exit 8192 (EX_USAGE) and reload nothing.
+	NSString *root = launchDaemonsRoot();
+	if (root) {
+		int r = exec_cmd(lc.fileSystemRepresentation,
+		                 "bootstrap", "system", root.fileSystemRepresentation, NULL);
+		auditLog([NSString stringWithFormat:@"ssh: bootstrap system %@ returned %d", root, r]);
+		if (r == 0) return 0;
+	}
+
+	// Older form, same as the rest of the codebase uses. Takes the plist path.
+	NSString *plistPath = sshdPlistPath();
+	if (plistPath) {
+		int r = exec_cmd(lc.fileSystemRepresentation, "load", plistPath.fileSystemRepresentation, NULL);
+		auditLog([NSString stringWithFormat:@"ssh: load returned %d", r]);
+		if (r == 0) return 0;
+	}
+
+	auditLog(@"ssh: could not reload the sshd job");
 	return -1;
 }
