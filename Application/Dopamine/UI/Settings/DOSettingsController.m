@@ -35,6 +35,29 @@
 - (UIImage *)iconForBundleID:(NSString *)bundleID;
 @end
 
+static void DOAnchorActionSheet(UIAlertController *alert, UIViewController *controller, UIView *source)
+{
+    UIPopoverPresentationController *popover = alert.popoverPresentationController;
+    if (!popover) return;
+
+    UIView *view = controller.view;
+    CGRect visible = CGRectIntersection(view.bounds, view.safeAreaLayoutGuide.layoutFrame);
+    if (CGRectIsEmpty(visible)) visible = view.bounds;
+    CGRect anchor = source.window == view.window && source.window
+        ? CGRectIntersection([source convertRect:source.bounds toView:view], visible) : CGRectNull;
+    popover.sourceView = view;
+    popover.sourceRect = CGRectIsEmpty(anchor)
+        ? CGRectMake(CGRectGetMidX(visible), CGRectGetMidY(visible), 1, 1) : anchor;
+}
+
+static void DOPresentSettingsError(UIViewController *controller, NSString *message)
+{
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:DOLocalizedString(@"Log_Error")
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:DOLocalizedString(@"Button_Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [controller presentViewController:alert animated:YES completion:nil];
+}
+
 @implementation DOSettingsController
 
 - (void)viewDidLoad
@@ -428,7 +451,7 @@
                     [unmountSpecifier setProperty:[DOButtonCell class] forKey:@"cellClass"];
                     [unmountSpecifier setProperty:buttonHeight forKey:@"height"];
                     [unmountSpecifier setProperty:@"folder.badge.gearshape" forKey:@"image"];
-                    [unmountSpecifier setProperty:@"unmountPressed" forKey:@"action"];
+                    [unmountSpecifier setProperty:@"unmountPressed:" forKey:@"action"];
                     [specifiers addObject:unmountSpecifier];
                 }
             }
@@ -605,11 +628,13 @@
 
 - (void)setAppJITEnabled:(id)value specifier:(PSSpecifier *)specifier
 {
-    [self setPreferenceValue:value specifier:specifier];
     DOEnvironmentManager *envManager = [DOEnvironmentManager sharedManager];
-    if (envManager.isJailbroken) {
-        jbclient_platform_jbsettings_set_bool("markAppsAsDebugged", ((NSNumber *)value).boolValue);
+    if (envManager.isJailbroken && jbclient_platform_jbsettings_set_bool("markAppsAsDebugged", ((NSNumber *)value).boolValue) != 0) {
+        [self reloadSpecifiers];
+        DOPresentSettingsError(self, NSLocalizedString(@"The setting could not be saved.", nil));
+        return;
     }
+    [self setPreferenceValue:value specifier:specifier];
 }
 
 - (id)readJetsamMultiplier:(PSSpecifier *)specifier
@@ -624,11 +649,13 @@
 
 - (void)setJetsamMultiplier:(id)value specifier:(PSSpecifier *)specifier
 {
-    [self setPreferenceValue:value specifier:specifier];
     DOEnvironmentManager *envManager = [DOEnvironmentManager sharedManager];
-    if (envManager.isJailbroken) {
-        jbclient_platform_jbsettings_set_double("jetsamMultiplier", ((NSNumber *)value).doubleValue / 2);
+    if (envManager.isJailbroken && jbclient_platform_jbsettings_set_double("jetsamMultiplier", ((NSNumber *)value).doubleValue / 2) != 0) {
+        [self reloadSpecifiers];
+        DOPresentSettingsError(self, NSLocalizedString(@"The setting could not be saved.", nil));
+        return;
     }
+    [self setPreferenceValue:value specifier:specifier];
 }
 
 - (void)setRemoveJailbreakEnabled:(id)value specifier:(PSSpecifier *)specifier
@@ -817,8 +844,14 @@
 - (void)hideUnhideJailbreakPressed
 {
     DOEnvironmentManager *envManager = [DOEnvironmentManager sharedManager];
-    [envManager setJailbreakHidden:!envManager.isJailbreakHidden];
+    NSArray<NSString *> *warnings = [envManager setJailbreakHiddenAndCollectRecoveryWarnings:!envManager.isJailbreakHidden];
     [self reloadSpecifiers];
+    if (warnings.count == 0) return;
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Info.plist recovery skipped", nil)
+        message:[warnings componentsJoinedByString:@"\n\n"] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"OK", nil) style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)removeJailbreakPressed
@@ -884,23 +917,9 @@
             return;
         }
 
-        if (mountPath.length > 1) {
-            NSString *plistFilePath = JBROOT_PATH(@"/mnt/newFakePath.plist");
-            NSMutableDictionary *plistDictionary = [NSMutableDictionary dictionaryWithContentsOfFile:plistFilePath];
-            if (!plistDictionary) {
-                plistDictionary = [NSMutableDictionary dictionary];
-            }
-            NSMutableArray *pathArray = plistDictionary[@"path"];
-            if (!pathArray) {
-                pathArray = [NSMutableArray array];
-            }
-            if (![pathArray containsObject:mountPath]) {
-                [pathArray addObject:mountPath];
-                [plistDictionary setObject:pathArray forKey:@"path"];
-                [[DOEnvironmentManager sharedManager] mountDictionary:[plistDictionary copy] writeToFile:plistFilePath];
-            } 
-
-            [[DOEnvironmentManager sharedManager] fakeMount:mountPath unmount:NO shouldDeleteMntFiles:NO];
+        NSError *error = nil;
+        if (![[DOEnvironmentManager sharedManager] addRecordedMountAtPath:mountPath error:&error]) {
+            DOPresentSettingsError(self, error.localizedDescription);
         }
     }];
     
@@ -912,11 +931,16 @@
     [self presentViewController:inputAlertController animated:YES completion:nil];
 }
 
-- (void)unmountPressed
+- (void)unmountPressed:(PSSpecifier *)specifier
 {
-    NSString *plistPath = JBROOT_PATH(@"/mnt/newFakePath.plist");
-    NSMutableDictionary *plist = [NSMutableDictionary dictionaryWithContentsOfFile:plistPath];
-    NSMutableArray *paths = [plist[@"path"] mutableCopy];
+    DOEnvironmentManager *manager = [DOEnvironmentManager sharedManager];
+    NSError *error = nil;
+    NSArray<NSString *> *paths = [manager recordedMountPathsWithError:&error];
+    if (!paths) {
+        DOPresentSettingsError(self, error.localizedDescription);
+        return;
+    }
+    __weak UIView *source = [self cachedCellForSpecifier:specifier];
     if (paths.count == 0) {
         UIAlertController *emptyAlert = [UIAlertController alertControllerWithTitle:DOLocalizedString(@"Input_Unmount_Title") message:DOLocalizedString(@"Empty_Mount_List") preferredStyle:UIAlertControllerStyleAlert];
         [emptyAlert addAction:[UIAlertAction actionWithTitle:DOLocalizedString(@"Button_Cancel") style:UIAlertActionStyleCancel handler:nil]];
@@ -944,17 +968,17 @@
             [actionAlertController setValue:attrActionTitle forKey:@"attributedTitle"];
     
             UIAlertAction *deletePathAction = [UIAlertAction actionWithTitle:DOLocalizedString(@"Button_Delete_Path_Only") style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
-                [paths removeObject:path];
-                plist[@"path"] = paths;
-                [[DOEnvironmentManager sharedManager] mountDictionary:plist writeToFile:plistPath];
+                NSError *failure = nil;
+                if (![manager removeRecordedMountAtPath:path recordOnly:YES error:&failure]) {
+                    DOPresentSettingsError(self, failure.localizedDescription);
+                }
             }];
-            
+
             UIAlertAction *deleteAction = [UIAlertAction actionWithTitle:DOLocalizedString(@"Button_Delete") style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
-                [[DOEnvironmentManager sharedManager] fakeMount:path unmount:YES shouldDeleteMntFiles:YES];
-                
-                [paths removeObject:path];
-                plist[@"path"] = paths;
-                [[DOEnvironmentManager sharedManager] mountDictionary:plist writeToFile:plistPath];
+                NSError *failure = nil;
+                if (![manager removeRecordedMountAtPath:path recordOnly:NO error:&failure]) {
+                    DOPresentSettingsError(self, failure.localizedDescription);
+                }
             }];
             
             UIAlertAction *viewAction = [UIAlertAction actionWithTitle:DOLocalizedString(@"Button_View") style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
@@ -967,6 +991,7 @@
                 }
             }];
             
+            viewAction.enabled = path.length > 1 && path.isAbsolutePath && [path isEqualToString:path.stringByStandardizingPath];
             UIAlertAction *cancelAction = [UIAlertAction actionWithTitle:DOLocalizedString(@"Button_Cancel") style:UIAlertActionStyleCancel handler:nil];
 
             [actionAlertController addAction:deleteAction];
@@ -974,6 +999,7 @@
             [actionAlertController addAction:deletePathAction];
             [actionAlertController addAction:cancelAction];
             
+            DOAnchorActionSheet(actionAlertController, self, source);
             [self presentViewController:actionAlertController animated:YES completion:nil];
         }];
         
@@ -984,6 +1010,7 @@
     
     [listAlertController addAction:cancelAction];
     
+    DOAnchorActionSheet(listAlertController, self, source);
     [self presentViewController:listAlertController animated:YES completion:nil];
 }
 
@@ -1325,7 +1352,8 @@
     NSInteger level = [self hideLevelForAppInfo:appInfo];
 
     cell.textLabel.text = appInfo[@"name"];
-    cell.detailTextLabel.text = bundleID;
+    cell.detailTextLabel.text = level < 0
+        ? [NSString stringWithFormat:@"%@ · %@", bundleID, NSLocalizedString(@"Saved state unknown", nil)] : bundleID;
     cell.textLabel.numberOfLines = 1;
     cell.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
@@ -1340,6 +1368,7 @@
     // filtered index, and toggleChanged: looks the app up in allApps.
     ((UISwitch *)cell.accessoryView).tag = [self.allApps indexOfObject:appInfo];
     ((UISwitch *)cell.accessoryView).on = level > 0;
+    ((UISwitch *)cell.accessoryView).hidden = level < 0;
 
     [self applyLevel:level toBadgeInCell:cell animated:NO];
     return cell;
@@ -1442,10 +1471,7 @@
 
     BOOL ok = [[DOEnvironmentManager sharedManager] setHideLevel:newLevel forBundleID:bundleID];
     if (!ok) {
-        // Persisting failed, so the rule did not stick. Put the switch back and
-        // say so instead of letting it look like the app was hidden when it was not.
-        [sender setOn:!sender.on animated:YES];
-        [self presentWriteFailureAlert];
+        [self refreshAfterFailedLevelWriteForBundleID:bundleID];
         return;
     }
 
@@ -1457,14 +1483,15 @@
     [fb impactOccurred];
 }
 
-- (void)presentWriteFailureAlert
+- (void)refreshAfterFailedLevelWriteForBundleID:(NSString *)bundleID
 {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:DOLocalizedString(@"App_Hide_Save_Failed_Title")
-                                                                     message:DOLocalizedString(@"App_Hide_Save_Failed_Message")
-                                                              preferredStyle:UIAlertControllerStyleAlert];
-    // Use the system's own cancel title rather than a new localisable string.
-    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    NSInteger actual = [[DOEnvironmentManager sharedManager] readPersistedHideLevelForBundleID:bundleID];
+    [self updateAppInfo:bundleID toLevel:actual];
+    [self.tableView reloadData];
+    NSString *message = actual < 0
+        ? NSLocalizedString(@"Saving stopped after an error. The saved state could not be verified.", nil)
+        : NSLocalizedString(@"Saving stopped after an error. The row shows the state read from disk; earlier steps may have been saved.", nil);
+    DOPresentSettingsError(self, message);
 }
 
 - (void)showHideLevelMenuForAppAtIndexPath:(NSIndexPath *)indexPath
@@ -1472,6 +1499,10 @@
     NSDictionary *appInfo = self.filteredApps[indexPath.row];
     NSString *bundleID = appInfo[@"bundleID"];
     NSInteger currentLevel = [self hideLevelForAppInfo:appInfo];
+    if (currentLevel < 0) {
+        DOPresentSettingsError(self, NSLocalizedString(@"The saved state is unknown. Reopen the list before changing this setting.", nil));
+        return;
+    }
     UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
 
     UIAlertController *alert = [UIAlertController
@@ -1487,7 +1518,7 @@
         UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             BOOL ok = [[DOEnvironmentManager sharedManager] setHideLevel:level forBundleID:bundleID];
             if (!ok) {
-                [self presentWriteFailureAlert];
+                [self refreshAfterFailedLevelWriteForBundleID:bundleID];
                 return;
             }
             [self updateAppInfo:bundleID toLevel:level];
@@ -1504,6 +1535,7 @@
     }
 
     [alert addAction:[UIAlertAction actionWithTitle:DOLocalizedString(@"Button_Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    DOAnchorActionSheet(alert, self, cell);
     [self presentViewController:alert animated:YES completion:nil];
 }
 

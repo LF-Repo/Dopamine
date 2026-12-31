@@ -929,9 +929,9 @@ static BOOL gAppHideRulesCacheValid = NO;
     return NO;
 }
 
-- (void)setInjectionBlocked:(BOOL)blocked forBundleID:(NSString *)bundleID
+- (BOOL)setInjectionBlocked:(BOOL)blocked forBundleID:(NSString *)bundleID
 {
-    if (!bundleID) return;
+    if (!bundleID) return NO;
 
     NSMutableDictionary *rules = [[self injectionRules] mutableCopy];
     if (blocked) {
@@ -976,9 +976,10 @@ static BOOL gAppHideRulesCacheValid = NO;
 
     if (!success) {
         NSLog(@"[InjectionBlock] %@ -> %@ (NOT persisted)", bundleID, blocked ? @"blocked" : @"allowed");
-        return;
+        return NO;
     }
     NSLog(@"[InjectionBlock] %@ -> %@", bundleID, blocked ? @"blocked" : @"allowed");
+    return YES;
 }
 
 - (NSArray<NSString *> *)allInjectionBlockedBundleIDs
@@ -1190,26 +1191,65 @@ static BOOL gAppHideRulesCacheValid = NO;
     return 0;
 }
 
+// Distinguish a new store from a store that cannot safely be read.
+static NSDictionary *DOReadSettingsDictionary(NSString *path, NSError **error)
+{
+    NSError *readError = nil;
+    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&readError];
+    if (!data) {
+        if ([readError.domain isEqualToString:NSCocoaErrorDomain] &&
+            (readError.code == NSFileReadNoSuchFileError || readError.code == NSFileNoSuchFileError)) return @{};
+        if (error) *error = readError;
+        return nil;
+    }
+    id plist = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:&readError];
+    if ([plist isKindOfClass:NSDictionary.class]) return plist;
+    if (error) *error = readError ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadCorruptFileError userInfo:nil];
+    return nil;
+}
+
+- (NSInteger)readPersistedHideLevelForBundleID:(NSString *)bundleID
+{
+    [DOEnvironmentManager invalidateInjectionRulesCache];
+    [DOEnvironmentManager invalidateAppHideRulesCache];
+    __block NSInteger level = -1;
+    [self runAsRoot:^{
+        [self runUnsandboxed:^{
+            NSDictionary *hide = DOReadSettingsDictionary([self appHideRulesPath], NULL);
+            NSDictionary *injection = DOReadSettingsDictionary([self injectionRulesPath], NULL);
+            if (!hide || !injection) return;
+            id hideRule = hide[bundleID];
+            id injectionRule = injection[bundleID];
+            if ((hideRule && ![hideRule isKindOfClass:NSDictionary.class]) ||
+                (injectionRule && ![injectionRule isKindOfClass:NSDictionary.class])) return;
+            id max = hideRule[@"HideNoInject"], high = hideRule[@"HideEnvironment"], low = injectionRule[@"BlockInjection"];
+            for (id value in @[max ?: @NO, high ?: @NO, low ?: @NO]) {
+                if (![value isKindOfClass:NSNumber.class] && ![value isKindOfClass:NSString.class]) return;
+            }
+            level = [max boolValue] ? 3 : [high boolValue] ? 2 : [low boolValue] ? 1 : 0;
+        }];
+    }];
+    return level;
+}
+
 - (BOOL)setHideLevel:(NSInteger)level forBundleID:(NSString *)bundleID
 {
     if (!bundleID) return NO;
-    if (level < 0 || level > 3) return NO;
 
     switch (level) {
-        case 0: // Off: clear both rule files for this app
-            [self setInjectionBlocked:NO forBundleID:bundleID];
-            return [self setEnvironmentHidden:NO forBundleID:bundleID];
-        case 1: // Low: block injection only, no environment hiding
-            [self setEnvironmentHidden:NO forBundleID:bundleID];
-            [self setInjectionBlocked:YES forBundleID:bundleID];
-            return YES;
-        case 2: // High: hook hide (in-process), no injection blocking
-            [self setInjectionBlocked:NO forBundleID:bundleID];
-            [self setEnvironmentNoInject:NO forBundleID:bundleID];
-            return [self setEnvironmentHidden:YES forBundleID:bundleID];
-        case 3: // Max: no-inject global hide (implies hidden)
-            [self setInjectionBlocked:NO forBundleID:bundleID];
-            return [self setEnvironmentNoInject:YES forBundleID:bundleID];
+        case 0:
+            return [self setInjectionBlocked:NO forBundleID:bundleID] &&
+                   [self setEnvironmentHidden:NO forBundleID:bundleID];
+        case 1:
+            return [self setEnvironmentHidden:NO forBundleID:bundleID] &&
+                   [self setInjectionBlocked:YES forBundleID:bundleID];
+        case 2:
+            return [self setInjectionBlocked:NO forBundleID:bundleID] &&
+                   [self setEnvironmentNoInject:NO forBundleID:bundleID] &&
+                   [self setEnvironmentHidden:YES forBundleID:bundleID];
+        case 3:
+            return [self setInjectionBlocked:NO forBundleID:bundleID] &&
+                   [self setEnvironmentNoInject:YES forBundleID:bundleID];
         default:
             return NO;
     }
@@ -1392,22 +1432,45 @@ static BOOL gAppHideRulesCacheValid = NO;
     return YES;
 }
 
-- (void)restoreURLSchemeForAppAtPath:(NSString *)appPath
+- (NSString *)reportInfoPlistRecoveryAtAppPath:(NSString *)appPath
 {
-    NSString *infoPlistPath = [appPath stringByAppendingPathComponent:@"Info.plist"];
-    NSString *backupPath = [infoPlistPath stringByAppendingString:@".hideurl_backup"];
+    NSString *infoPath = [appPath stringByAppendingPathComponent:@"Info.plist"];
+    NSString *backupPath = [infoPath stringByAppendingString:@".hideurl_backup"];
     NSFileManager *fm = [NSFileManager defaultManager];
-
-    if (![fm fileExistsAtPath:backupPath]) {
-        NSLog(@"[HideURLScheme] No backup found for %@", appPath);
-        return;
+    NSError *error = nil;
+    NSDictionary *backupAttributes = [fm attributesOfItemAtPath:backupPath error:&error];
+    NSString *status;
+    BOOL skipped = YES;
+    if (!backupAttributes && [error.domain isEqualToString:NSCocoaErrorDomain] &&
+        (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)) {
+        // No recovery was needed for an app without a backup. Keep this out of the UI log.
+        NSLog(@"[InfoPlistRecovery] No backup found for %@", appPath);
+        return nil;
     }
-
-    [fm removeItemAtPath:infoPlistPath error:nil];
-    [fm copyItemAtPath:backupPath toPath:infoPlistPath error:nil];
-    [fm removeItemAtPath:backupPath error:nil];
-
-    NSLog(@"[HideURLScheme] Restored %@", appPath);
+    if (![backupAttributes[NSFileType] isEqual:NSFileTypeRegular] ||
+        ![[fm attributesOfItemAtPath:infoPath error:nil][NSFileType] isEqual:NSFileTypeRegular]) {
+        status = NSLocalizedString(@"Info.plist recovery skipped: the current file or backup could not be verified. No files were changed.", nil);
+    } else {
+        NSData *currentData = [NSData dataWithContentsOfFile:infoPath];
+        NSData *backupData = [NSData dataWithContentsOfFile:backupPath];
+        id current = currentData ? [NSPropertyListSerialization propertyListWithData:currentData options:0 format:NULL error:nil] : nil;
+        id saved = backupData ? [NSPropertyListSerialization propertyListWithData:backupData options:0 format:NULL error:nil] : nil;
+        if (![current isKindOfClass:NSDictionary.class] || ![saved isKindOfClass:NSDictionary.class]) {
+            status = NSLocalizedString(@"Info.plist recovery skipped: the current file or backup is unreadable or invalid. No files were changed.", nil);
+        } else if ([currentData isEqualToData:backupData]) {
+            skipped = NO;
+            status = NSLocalizedString(@"Info.plist matches its backup. Nothing to restore; the backup was kept.", nil);
+        } else {
+            // Legacy backups do not prove where a difference came from, even for the same build.
+            status = NSLocalizedString(@"Info.plist recovery skipped: the differences from the backup cannot be verified. Both files were kept.", nil);
+        }
+    }
+    NSString *message = [NSString stringWithFormat:@"%@: %@", appPath.lastPathComponent, status];
+    NSLog(@"[InfoPlistRecovery] %@", message);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[DOUIManager sharedInstance] sendLog:message debug:NO];
+    });
+    return skipped ? message : nil;
 }
 
 - (void)hideJailbreakURLSchemes
@@ -1453,30 +1516,15 @@ static BOOL gAppHideRulesCacheValid = NO;
     }];
 }
 
-- (void)restoreJailbreakURLSchemes
+- (void)collectJailbreakURLRecoveryWarnings:(NSMutableArray<NSString *> *)warnings
 {
     NSArray<NSString *> *appNames = @[@"Reveil.app", @"PostBox.app", @"Santander.app", @"Cowabunga.app", @"Misaka.app"];
-    NSMutableArray<NSString *> *touchedApps = [NSMutableArray array];
-
     for (NSString *appName in appNames) {
         NSString *appPath = [self findAppPathForBundleName:appName];
         if (!appPath) continue;
-        NSString *backupPath = [[appPath stringByAppendingPathComponent:@"Info.plist"] stringByAppendingString:@".hideurl_backup"];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:backupPath]) {
-            [self restoreURLSchemeForAppAtPath:appPath];
-            [touchedApps addObject:appPath];
-        }
+        NSString *warning = [self reportInfoPlistRecoveryAtAppPath:appPath];
+        if (warning) [warnings addObject:warning];
     }
-
-    if (touchedApps.count == 0) return;
-
-    [self runAsRoot:^{
-        [self runUnsandboxed:^{
-            for (NSString *appPath in touchedApps) {
-                exec_cmd(JBROOT_PATH("/usr/bin/uicache"), "-p", appPath.fileSystemRepresentation, NULL);
-            }
-        }];
-    }];
 }
 
 #pragma mark - Library Audit
@@ -1617,11 +1665,17 @@ static BOOL gAppHideRulesCacheValid = NO;
 
 - (void)setJailbreakHidden:(BOOL)hidden
 {
+    (void)[self setJailbreakHiddenAndCollectRecoveryWarnings:hidden];
+}
+
+- (NSArray<NSString *> *)setJailbreakHiddenAndCollectRecoveryWarnings:(BOOL)hidden
+{
     if (hidden && ![self isJailbroken] && geteuid() != 0) {
         [self runTrollStoreAction:@"hide-jailbreak"];
-        return;
+        return @[];
     }
-    
+
+    NSMutableArray<NSString *> *warnings = [NSMutableArray array];
     void (^actionBlock)(void) = ^{
         BOOL alreadyHidden = [self isJailbreakHidden];
         if (hidden != alreadyHidden) {
@@ -1681,7 +1735,7 @@ static BOOL gAppHideRulesCacheValid = NO;
                 }
 
                 [self restoreHiddenItems];
-                [self restoreJailbreakURLSchemes];
+                [self collectJailbreakURLRecoveryWarnings:warnings];
 
                 // Remove any existing /var/jb node first. While hidden, an app or
                 // a daemon can have created /var/jb as a REAL directory (stray
@@ -1725,6 +1779,7 @@ static BOOL gAppHideRulesCacheValid = NO;
     else {
         actionBlock();
     }
+    return [warnings copy];
 }
 
 - (NSString *)accessibleKernelPath
@@ -2103,31 +2158,24 @@ static BOOL gAppHideRulesCacheValid = NO;
                     continue;
                 }
 
+                if (!hide) {
+                    [self reportInfoPlistRecoveryAtAppPath:appPath];
+                    continue;
+                }
+
                 NSString *infoPath = [appPath stringByAppendingPathComponent:@"Info.plist"];
                 if (![fm fileExistsAtPath:infoPath]) {
                     NSLog(@"[URLHide] Info.plist not found: %@", infoPath);
                     continue;
                 }
 
-                NSString *backup = [infoPath stringByAppendingString:@".hideurl_backup"];
                 BOOL any = NO;
-
-                if (hide) {
-                    for (NSString *scheme in targets[appName]) {
-                        if ([self hideURLSchemeInPlist:infoPath scheme:scheme]) {
-                            NSLog(@"[URLHide] hid %@ in %@", scheme, appPath);
-                            any = YES;
-                        } else {
-                            NSLog(@"[URLHide] failed to hide %@ in %@", scheme, appPath);
-                        }
-                    }
-                } else {
-                    if ([fm fileExistsAtPath:backup]) {
-                        [fm removeItemAtPath:infoPath error:nil];
-                        [fm copyItemAtPath:backup toPath:infoPath error:nil];
-                        [fm removeItemAtPath:backup error:nil];
-                        NSLog(@"[URLHide] restored %@", appPath);
+                for (NSString *scheme in targets[appName]) {
+                    if ([self hideURLSchemeInPlist:infoPath scheme:scheme]) {
+                        NSLog(@"[URLHide] hid %@ in %@", scheme, appPath);
                         any = YES;
+                    } else {
+                        NSLog(@"[URLHide] failed to hide %@ in %@", scheme, appPath);
                     }
                 }
 
@@ -2145,31 +2193,173 @@ static BOOL gAppHideRulesCacheValid = NO;
     }];
 }
 
-- (void)mountDictionary:(NSDictionary *)dictionary writeToFile:(NSString *)path
+static NSError *DOMountError(NSInteger code, NSString *description, NSError *underlying)
 {
-    [self runAsRoot:^{
-        [self runUnsandboxed:^{
-            [dictionary writeToFile:path atomically:YES];
-        }];
-    }];
+    NSMutableDictionary *info = [@{NSLocalizedDescriptionKey: description} mutableCopy];
+    if (underlying) info[NSUnderlyingErrorKey] = underlying;
+    return [NSError errorWithDomain:@"DOMountRecords" code:code userInfo:info];
 }
 
-- (void)fakeMount:(NSString *)path unmount:(BOOL)unmount shouldDeleteMntFiles:(BOOL)shouldDeleteMntFiles
+static BOOL DOIsRecordedMountPath(NSString *path)
 {
+    return [path isKindOfClass:NSString.class] && path.length > 1 && path.isAbsolutePath &&
+           [path isEqualToString:path.stringByStandardizingPath] &&
+           [path rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0]].location == NSNotFound;
+}
+
+static NSDictionary *DOReadMountRecords(NSString *path, NSError **error)
+{
+    NSDictionary *records = DOReadSettingsDictionary(path, error);
+    if (!records) return nil;
+    id paths = records[@"path"] ?: @[];
+    if (![paths isKindOfClass:NSArray.class]) {
+        if (error) *error = DOMountError(1, NSLocalizedString(@"The mount list is invalid and was not changed.", nil), nil);
+        return nil;
+    }
+    for (id entry in paths) {
+        if (![entry isKindOfClass:NSString.class] || [entry length] == 0) {
+            if (error) *error = DOMountError(1, NSLocalizedString(@"The mount list contains an invalid path and was not changed.", nil), nil);
+            return nil;
+        }
+    }
+    return records;
+}
+
+- (NSArray<NSString *> *)recordedMountPathsWithError:(NSError **)error
+{
+    __block NSArray *paths = nil;
+    __block NSError *failure = nil;
     [self runAsRoot:^{
         [self runUnsandboxed:^{
-            if (unmount) {
-                exec_cmd(JBROOT_PATH("/basebin/jbctl"), "internal", "unmount", path.fileSystemRepresentation, NULL);
-            } else {
-                exec_cmd(JBROOT_PATH("/basebin/jbctl"), "internal", "mount", path.fileSystemRepresentation, NULL);
-            }
-            
-            if (shouldDeleteMntFiles) {
-                NSString *targetPath = JBROOT_PATH([@"/mnt" stringByAppendingString:path]);
-                [[NSFileManager defaultManager] removeItemAtPath:targetPath error:nil];
-            }
+            NSError *readError = nil;
+            NSDictionary *records = DOReadMountRecords(JBROOT_PATH(@"/mnt/newFakePath.plist"), &readError);
+            failure = readError;
+            if (records) paths = records[@"path"] ?: @[];
         }];
     }];
+    if (!paths && error) *error = failure ?: DOMountError(1, NSLocalizedString(@"The mount list could not be read.", nil), nil);
+    return paths;
+}
+
+// The existing mount command is unchanged; only its exit status is consumed.
+- (int)performMountOperationAtPath:(NSString *)path unmount:(BOOL)unmount
+{
+    return unmount ? exec_cmd(JBROOT_PATH("/basebin/jbctl"), "internal", "unmount", path.fileSystemRepresentation, NULL)
+                   : exec_cmd(JBROOT_PATH("/basebin/jbctl"), "internal", "mount", path.fileSystemRepresentation, NULL);
+}
+
+- (BOOL)cleanUnmountedPath:(NSString *)path error:(NSError **)error
+{
+    NSString *root = JBROOT_PATH(@"/mnt");
+    NSString *target = [root stringByAppendingString:path];
+    NSString *parent = target.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath;
+    NSString *resolvedRoot = root.stringByResolvingSymlinksInPath;
+    if (!DOIsRecordedMountPath(path) || (![parent isEqual:resolvedRoot] &&
+        ![parent hasPrefix:[resolvedRoot stringByAppendingString:@"/"]])) {
+        if (error) *error = DOMountError(4, NSLocalizedString(@"The cleanup path is outside the mount directory.", nil), nil);
+        return NO;
+    }
+    if (rmdir(target.fileSystemRepresentation) == 0) return YES;
+    int code = errno;
+    if (code == ENOENT) return YES;
+    if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
+    return NO;
+}
+
+- (BOOL)updateRecordedMountAtPath:(NSString *)path removing:(BOOL)removing recordOnly:(BOOL)recordOnly error:(NSError **)error
+{
+    if (![path isKindOfClass:NSString.class] || path.length == 0 || (!recordOnly && !DOIsRecordedMountPath(path))) {
+        if (error) *error = DOMountError(1, NSLocalizedString(@"Invalid mount path. Legacy records can be removed using Delete Record Only.", nil), nil);
+        return NO;
+    }
+    __block BOOL success = NO;
+    __block NSError *failure = nil;
+    [self runAsRoot:^{
+        [self runUnsandboxed:^{
+            NSString *listPath = JBROOT_PATH(@"/mnt/newFakePath.plist");
+            NSError *readError = nil;
+            NSMutableDictionary *records = [DOReadMountRecords(listPath, &readError) mutableCopy];
+            if (!records) {
+                failure = readError;
+                return;
+            }
+            NSMutableArray *paths = [records[@"path"] mutableCopy] ?: [NSMutableArray array];
+            BOOL existed = [paths containsObject:path];
+            if (removing && !existed) {
+                failure = DOMountError(1, NSLocalizedString(@"The mount record no longer exists. Open the list again.", nil), nil);
+                return;
+            }
+            if (!recordOnly) {
+                int status = [self performMountOperationAtPath:path unmount:removing];
+                if (status != 0) {
+                    failure = DOMountError(2, [NSString stringWithFormat:NSLocalizedString(@"The mount command failed (status %d); the list was not changed.", nil), status], nil);
+                    return;
+                }
+            }
+            if (removing) [paths removeObject:path];
+            else if (!existed) [paths addObject:path];
+            BOOL needsWrite = removing || !existed;
+            if (needsWrite) {
+                records[@"path"] = paths;
+                NSError *writeError = nil;
+                NSData *data = [NSPropertyListSerialization dataWithPropertyList:records format:NSPropertyListXMLFormat_v1_0 options:0 error:&writeError];
+                if (!data || ![data writeToFile:listPath options:NSDataWritingAtomic error:&writeError]) {
+                    NSString *message = recordOnly ? NSLocalizedString(@"The mount record could not be saved.", nil)
+                        : NSLocalizedString(@"The operation succeeded, but the mount list could not be saved. No cleanup was attempted.", nil);
+                    failure = DOMountError(3, message, writeError);
+                    return;
+                }
+            }
+            NSError *cleanupError = nil;
+            if (removing && !recordOnly) {
+                NSString *target = path.stringByStandardizingPath;
+                NSString *prefix = [target stringByAppendingString:@"/"];
+                for (NSString *entry in paths) {
+                    NSString *remaining = entry.stringByStandardizingPath;
+                    if ([remaining isEqualToString:target] || [remaining hasPrefix:prefix] ||
+                        [target hasPrefix:[remaining stringByAppendingString:@"/"]]) {
+                        failure = DOMountError(4, NSLocalizedString(@"Unmounted and updated the list, but skipped cleanup because another record overlaps this directory.", nil), nil);
+                        return;
+                    }
+                }
+                if (![self cleanUnmountedPath:path error:&cleanupError]) {
+                    failure = DOMountError(4, NSLocalizedString(@"Unmounted and updated the list, but directory cleanup failed.", nil), cleanupError);
+                    return;
+                }
+            }
+            success = YES;
+        }];
+    }];
+    if (!success && error) *error = failure ?: DOMountError(2, NSLocalizedString(@"The operation could not be completed.", nil), nil);
+    return success;
+}
+
+- (BOOL)addRecordedMountAtPath:(NSString *)path error:(NSError **)error
+{
+    return [self updateRecordedMountAtPath:path removing:NO recordOnly:NO error:error];
+}
+
+- (BOOL)removeRecordedMountAtPath:(NSString *)path recordOnly:(BOOL)recordOnly error:(NSError **)error
+{
+    return [self updateRecordedMountAtPath:path removing:YES recordOnly:recordOnly error:error];
+}
+
+- (BOOL)fakeMount:(NSString *)path unmount:(BOOL)unmount shouldDeleteMntFiles:(BOOL)shouldDeleteMntFiles
+{
+    __block BOOL success = NO;
+    [self runAsRoot:^{
+        [self runUnsandboxed:^{
+            int status = [self performMountOperationAtPath:path unmount:unmount];
+            if (status != 0) {
+                NSLog(@"[Mount] Command failed for %@ (status %d)", path, status);
+                return;
+            }
+            NSError *cleanupError = nil;
+            success = !unmount || !shouldDeleteMntFiles || [self cleanUnmountedPath:path error:&cleanupError];
+            if (!success) NSLog(@"[Mount] Unmounted %@; cleanup failed: %@", path, cleanupError);
+        }];
+    }];
+    return success;
 }
 
 @end

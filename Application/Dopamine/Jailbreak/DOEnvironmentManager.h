@@ -86,11 +86,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (int)setPrivatePrebootProtected:(BOOL)protected;
 - (BOOL)isJailbreakHidden;
 - (void)setJailbreakHidden:(BOOL)hidden;
+// Returns only backup-check warnings from this call, not the result of changing the hidden state.
+- (NSArray<NSString *> *)setJailbreakHiddenAndCollectRecoveryWarnings:(BOOL)hidden;
 
 - (NSString *)injectionRulesPath;
 - (NSDictionary *)injectionRules;
 - (BOOL)isInjectionBlockedForBundleID:(NSString *)bundleID;
-- (void)setInjectionBlocked:(BOOL)blocked forBundleID:(NSString *)bundleID;
+- (BOOL)setInjectionBlocked:(BOOL)blocked forBundleID:(NSString *)bundleID;
 - (NSArray<NSString *> *)allInjectionBlockedBundleIDs;
 
 - (BOOL)isPACBypassRequired;
@@ -116,10 +118,15 @@ NS_ASSUME_NONNULL_BEGIN
 // Hide Manager: unified per-app level derived from the original rule files.
 // 0 = Off, 1 = Low (block injection), 2 = High (hook hide), 3 = Max (no-inject).
 - (NSInteger)hideLevelForBundleID:(NSString *)bundleID;
+// Read-only status for the settings UI; -1 means the on-disk state is unknown.
+- (NSInteger)readPersistedHideLevelForBundleID:(NSString *)bundleID;
 - (BOOL)setHideLevel:(NSInteger)level forBundleID:(NSString *)bundleID;
 
-- (void)mountDictionary:(NSDictionary *)dictionary writeToFile:(NSString *)path;
-- (void)fakeMount:(NSString *)path unmount:(BOOL)unmount shouldDeleteMntFiles:(BOOL)shouldDeleteMntFiles;
+- (nullable NSArray<NSString *> *)recordedMountPathsWithError:(NSError **)error;
+// NO requires showing the error; a completed operation or list update is not rolled back.
+- (BOOL)addRecordedMountAtPath:(NSString *)path error:(NSError **)error;
+- (BOOL)removeRecordedMountAtPath:(NSString *)path recordOnly:(BOOL)recordOnly error:(NSError **)error;
+- (BOOL)fakeMount:(NSString *)path unmount:(BOOL)unmount shouldDeleteMntFiles:(BOOL)shouldDeleteMntFiles;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <dispatch/dispatch.h>
 
 // The jailbreak settings live in gSystemInfo, which is plain in-memory state and
@@ -57,7 +60,15 @@ static const char *jbsettings_legacyPath(void)
 // makes that self-healing instead of permanent.
 static bool gJBSettingsLoaded = false;
 
-static void jbsettings_save(void);
+static bool jbsettings_save(const char *key, CFTypeRef value);
+static bool jbsettings_write(CFDictionaryRef dict, bool migrating);
+
+typedef enum {
+	JBSettingsReadOK,
+	JBSettingsReadMissing,
+	JBSettingsReadInvalid,
+	JBSettingsReadFailed,
+} JBSettingsReadResult;
 
 static bool jbsettings_memoryIsZeroed(void)
 {
@@ -67,36 +78,33 @@ static bool jbsettings_memoryIsZeroed(void)
 	    && !jbsetting(spinlockFixEnhanced);
 }
 
-// Parse the plist at `path` into gSystemInfo. Returns true when a usable
-// dictionary was read and applied.
-static bool jbsettings_loadFrom(const char *path)
+static JBSettingsReadResult jbsettings_read(const char *path, CFDictionaryRef *out)
 {
-	if (!path) return false;
+	if (!path) return JBSettingsReadFailed;
 
 	FILE *f = fopen(path, "rb");
-	if (!f) return false;
+	if (!f) return errno == ENOENT ? JBSettingsReadMissing : JBSettingsReadFailed;
 
-	long size = -1;
-	if (fseek(f, 0, SEEK_END) == 0) size = ftell(f);
-	if (size <= 0 || size > 4096) { fclose(f); return false; }
-	rewind(f);
+	unsigned char buf[4097];
+	size_t got = fread(buf, 1, sizeof(buf), f);
+	bool readFailed = ferror(f);
+	if (fclose(f) != 0 || readFailed) return JBSettingsReadFailed;
+	if (got == 0 || got == sizeof(buf)) return JBSettingsReadInvalid;
 
-	unsigned char buf[4096];
-	size_t got = fread(buf, 1, (size_t)size, f);
-	if (got != (size_t)size) { fclose(f); return false; }
-	fclose(f);
-
-	CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)size);
-	if (!data) return false;
-
+	CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)got);
+	if (!data) return JBSettingsReadFailed;
 	CFPropertyListRef plist = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL);
 	CFRelease(data);
 	if (!plist || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
 		if (plist) CFRelease(plist);
-		return false;
+		return JBSettingsReadInvalid;
 	}
+	*out = (CFDictionaryRef)plist;
+	return JBSettingsReadOK;
+}
 
-	CFDictionaryRef dict = (CFDictionaryRef)plist;
+static void jbsettings_apply(CFDictionaryRef dict, const char *path)
+{
 
 	CFBooleanRef boolValue = CFDictionaryGetValue(dict, CFSTR("markAppsAsDebugged"));
 	if (boolValue && CFGetTypeID(boolValue) == CFBooleanGetTypeID()) {
@@ -136,100 +144,124 @@ static bool jbsettings_loadFrom(const char *path)
 				(int)jbsetting(markAppsAsDebugged));
 		fclose(log);
 	}
-
-	CFRelease(plist);
-	return true;
 }
 
-// Load once per launchd start. Reads the user-data copy first; if that is absent
-// (first run after this change) it falls back to the old in-basebin location so an
-// existing value is not lost, and immediately rewrites it to the durable path.
+static void jbsettings_logResult(const char *message, const char *path, int result)
+{
+	FILE *log = fopen("/var/mobile/Documents/noinject_log.txt", "a");
+	if (log) {
+		fprintf(log, "jbsettings: %s at %s (result %d)\n", message, path, result);
+		fclose(log);
+	}
+}
+
 void jbsettings_load(void)
 {
 	if (gJBSettingsLoaded) return;
 
-	bool ok = jbsettings_loadFrom(jbsettings_path());
-
-	if (!ok) {
+	const char *path = jbsettings_path();
+	CFDictionaryRef dict = NULL;
+	JBSettingsReadResult result = jbsettings_read(path, &dict);
+	if (result == JBSettingsReadOK) {
+		jbsettings_apply(dict, path);
+		CFRelease(dict);
+	} else if (result == JBSettingsReadMissing) {
 		const char *legacy = jbsettings_legacyPath();
-		if (legacy && jbsettings_loadFrom(legacy)) {
-			jbsettings_save();	// migrate to the durable location
-			unlink(legacy);
+		if (legacy) {
+			result = jbsettings_read(legacy, &dict);
+			if (result == JBSettingsReadOK) {
+				jbsettings_apply(dict, legacy);
+				CFDictionaryRef saved = NULL;
+				CFDictionaryRef old = NULL;
+				bool migrated = jbsettings_write(dict, true) &&
+					jbsettings_read(path, &saved) == JBSettingsReadOK && CFEqual(dict, saved) &&
+					jbsettings_read(legacy, &old) == JBSettingsReadOK && CFEqual(dict, old);
+				if (saved) CFRelease(saved);
+				if (old) CFRelease(old);
+				if (!migrated) {
+					jbsettings_logResult("migration not verified; legacy retained", legacy, 0);
+				} else if (unlink(legacy) != 0) {
+					jbsettings_logResult("migration verified; legacy cleanup failed", legacy, errno);
+				}
+				CFRelease(dict);
+			} else if (result != JBSettingsReadMissing) {
+				jbsettings_logResult("legacy read failed", legacy, result);
+				return;
+			}
 		}
+	} else {
+		jbsettings_logResult("read failed; not migrating over existing file", path, result);
+		return;
 	}
-
-	if (ok || gJBSettingsLoaded) return;
-
-	// Nothing on disk at all: normal on a device that never changed a setting.
-	FILE *log = fopen("/var/mobile/Documents/noinject_log.txt", "a");
-	if (log) {
-		fprintf(log, "jbsettings_load: NO FILE at %s (using defaults)\n", jbsettings_path());
-		fclose(log);
-	}
-	// Mark as loaded even when absent: otherwise every read retries the disk and
-	// spams the log, and a fresh device never reaches a stable state.
 	gJBSettingsLoaded = true;
 }
 
-static void jbsettings_save(void)
+static bool jbsettings_save(const char *key, CFTypeRef value)
+{
+	CFDictionaryRef existing = NULL;
+	JBSettingsReadResult result = jbsettings_read(jbsettings_path(), &existing);
+	if (result == JBSettingsReadMissing) {
+		const char *legacy = jbsettings_legacyPath();
+		if (legacy) result = jbsettings_read(legacy, &existing);
+		// Do not replace the only durable source with a partial settings snapshot.
+		if (existing) CFRelease(existing);
+		if (result != JBSettingsReadMissing) return false;
+	} else if (result != JBSettingsReadOK) {
+		return false;
+	}
+
+	// Keep keys this version does not own, including ones kept by migration.
+	CFMutableDictionaryRef dict = existing ? CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, existing) :
+		CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (existing) CFRelease(existing);
+	if (!dict) return false;
+
+	CFStringRef settingKey = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+	if (!settingKey) {
+		CFRelease(dict);
+		return false;
+	}
+	CFDictionarySetValue(dict, settingKey, value);
+	CFRelease(settingKey);
+
+	bool saved = jbsettings_write(dict, result == JBSettingsReadMissing);
+	if (saved) {
+		jbsettings_apply(dict, jbsettings_path());
+		gJBSettingsLoaded = true;
+	}
+	CFRelease(dict);
+	return saved;
+}
+
+static bool jbsettings_write(CFDictionaryRef dict, bool migrating)
 {
 	const char *path = jbsettings_path();
-	if (!path) return;
-
-	CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	if (!dict) return;
-
-	CFDictionarySetValue(dict, CFSTR("markAppsAsDebugged"),
-		jbsetting(markAppsAsDebugged) ? kCFBooleanTrue : kCFBooleanFalse);
-
-	double jetsam = jbsetting(jetsamMultiplier);
-	CFNumberRef jetsamNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &jetsam);
-	if (jetsamNum) {
-		CFDictionarySetValue(dict, CFSTR("jetsamMultiplier"), jetsamNum);
-		CFRelease(jetsamNum);
-	}
-
-	double restoreMult = jbsetting(noInjectRestoreMultiplier);
-	CFNumberRef restoreNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &restoreMult);
-	if (restoreNum) {
-		CFDictionarySetValue(dict, CFSTR("noInjectRestoreMultiplier"), restoreNum);
-		CFRelease(restoreNum);
-	}
-
-	CFDictionarySetValue(dict, CFSTR("spinlockFixEnhanced"),
-		jbsetting(spinlockFixEnhanced) ? kCFBooleanTrue : kCFBooleanFalse);
-
 	CFDataRef data = CFPropertyListCreateData(kCFAllocatorDefault, dict,
 		kCFPropertyListBinaryFormat_v1_0, 0, NULL);
-	CFRelease(dict);
-	if (!data) return;
+	if (!data) return false;
 
-	// Write to a sibling temp file and rename over the real one. Writing the
-	// target directly means an interruption mid-write (launchd restart, kill,
-	// disk pressure) leaves a truncated plist behind, and load() then fails to
-	// parse it and silently keeps every setting at its zeroed default. That is
-	// the "my configuration disappeared by itself" symptom.
 	char tmpPath[PATH_MAX];
-	strlcpy(tmpPath, path, sizeof(tmpPath));
-	strlcat(tmpPath, ".tmp", sizeof(tmpPath));
-
-	FILE *f = fopen(tmpPath, "wb");
-	if (f) {
-		size_t len = (size_t)CFDataGetLength(data);
-		size_t wrote = fwrite(CFDataGetBytePtr(data), 1, len, f);
-		int flushOk = (fflush(f) == 0);
-		int closeOk = (fclose(f) == 0);
-		// f is closed unconditionally above, so the failure path must not close it
-		// again; it only discards the partial file.
-		if (wrote == len && flushOk && closeOk && rename(tmpPath, path) == 0) {
-			// renamed atomically over the previous plist
+	int length = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.XXXXXX", path);
+	int fd = length > 0 && (size_t)length < sizeof(tmpPath) ? mkstemp(tmpPath) : -1;
+	bool saved = false;
+	if (fd >= 0) {
+		FILE *f = fdopen(fd, "wb");
+		if (f) {
+			size_t len = (size_t)CFDataGetLength(data);
+			bool written = len <= 4096 && fwrite(CFDataGetBytePtr(data), 1, len, f) == len;
+			bool flushed = written && fflush(f) == 0 && fsync(fd) == 0;
+			bool closed = fclose(f) == 0;
+			if (flushed && closed) {
+				// A migration must not replace a new file created since the read.
+				saved = migrating ? renamex_np(tmpPath, path, RENAME_EXCL) == 0 : rename(tmpPath, path) == 0;
+			}
+		} else {
+			close(fd);
 		}
-		else {
-			unlink(tmpPath);
-		}
+		if (!saved) unlink(tmpPath);
 	}
 	CFRelease(data);
+	return saved;
 }
 
 int jbsettings_get(const char *key, xpc_object_t *valueOut)
@@ -239,9 +271,10 @@ int jbsettings_get(const char *key, xpc_object_t *valueOut)
 	// Self-heal: if the in-memory copy looks zeroed, try the disk again. A
 	// boomerang round trip across a userspace reboot can hand back a struct
 	// without these fields, and without this the UI would read defaults forever.
-	if (jbsettings_memoryIsZeroed()) {
+	if (!gJBSettingsLoaded || jbsettings_memoryIsZeroed()) {
 		gJBSettingsLoaded = false;
 		jbsettings_load();
+		if (!gJBSettingsLoaded) return -1;
 	}
 
 	if (!strcmp(key, "markAppsAsDebugged")) {
@@ -267,25 +300,19 @@ int jbsettings_set(const char *key, xpc_object_t value)
 {
 	if (!key || !value) return -1;
 
-	if (!strcmp(key, "markAppsAsDebugged") && xpc_get_type(value) == XPC_TYPE_BOOL) {
-		gSystemInfo.jailbreakSettings.markAppsAsDebugged = xpc_bool_get_value(value);
-		jbsettings_save();
-		return 0;
+	xpc_type_t type = xpc_get_type(value);
+	if (type == XPC_TYPE_BOOL &&
+		(!strcmp(key, "markAppsAsDebugged") || !strcmp(key, "spinlockFixEnhanced"))) {
+		return jbsettings_save(key, xpc_bool_get_value(value) ? kCFBooleanTrue : kCFBooleanFalse) ? 0 : -1;
 	}
-	else if (!strcmp(key, "jetsamMultiplier") && xpc_get_type(value) == XPC_TYPE_DOUBLE) {
-		gSystemInfo.jailbreakSettings.jetsamMultiplier = xpc_double_get_value(value);
-		jbsettings_save();
-		return 0;
-	}
-	else if (!strcmp(key, "spinlockFixEnhanced") && xpc_get_type(value) == XPC_TYPE_BOOL) {
-		gSystemInfo.jailbreakSettings.spinlockFixEnhanced = xpc_bool_get_value(value);
-		jbsettings_save();
-		return 0;
-	}
-	else if (!strcmp(key, "noInjectRestoreMultiplier") && xpc_get_type(value) == XPC_TYPE_DOUBLE) {
-		gSystemInfo.jailbreakSettings.noInjectRestoreMultiplier = xpc_double_get_value(value);
-		jbsettings_save();
-		return 0;
+	if (type == XPC_TYPE_DOUBLE &&
+		(!strcmp(key, "jetsamMultiplier") || !strcmp(key, "noInjectRestoreMultiplier"))) {
+		double number = xpc_double_get_value(value);
+		CFNumberRef plistValue = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &number);
+		if (!plistValue) return -1;
+		bool saved = jbsettings_save(key, plistValue);
+		CFRelease(plistValue);
+		return saved ? 0 : -1;
 	}
 	return -1;
 }
